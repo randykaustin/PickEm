@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {noVig, predict, rank, riskLabel, evaluate} from './model.mjs';
+import {noVig, predict, rank, riskLabel, evaluate, expectedConfidencePoints} from './model.mjs';
 import {snapshot} from './data.mjs';
 test('normalizes symmetric odds',()=>assert.equal(noVig(-110,-110),.5));
 test('validates odds',()=>assert.throws(()=>noVig(0,-110)));
@@ -19,3 +19,5 @@ test('grades predictions against market with Brier score',()=>{
   const result=evaluate([g]);assert.equal(result.correct,1);assert.equal(result.marketCorrect,1);
   assert.ok(result.brier>=0 && result.brier<=1);assert.equal(evaluate(snapshot.games),null);
 });
+
+test("expected points use assigned points and require a complete slate",()=>{const x=expectedConfidencePoints([{probability:.8,points:2},{probability:.6,points:1}],2);assert.deepEqual(x,{expected:2.2,possible:3});assert.equal(expectedConfidencePoints([{probability:.8,points:1}],2),null)});

@@ -30,6 +30,12 @@ export function rank(games) {
   const points = new Map(sorted.map((g,i) => [g.id, sorted.length-i]));
   return predictions.map(g => ({...g, points: points.get(g.id)}));
 }
+export function expectedConfidencePoints(predictions, slateSize=predictions.length) {
+  if (!predictions.length || predictions.length !== slateSize ||
+      predictions.some(g => !Number.isFinite(g.probability) || !Number.isInteger(g.points))) return null;
+  return {expected: predictions.reduce((sum,g)=>sum+g.probability*g.points,0),
+    possible: predictions.reduce((sum,g)=>sum+g.points,0)};
+}
 export function riskLabel(game) {
   if (game.probability < .60 || game.modelDisagreement) return "High";
   if (game.probability < .75 || game.modelSpread >= .15) return "Watch";

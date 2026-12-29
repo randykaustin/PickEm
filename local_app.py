@@ -16,6 +16,7 @@ import time
 import threading
 import data_pull
 import learning
+import market_watch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
@@ -54,6 +55,17 @@ def initialize(db):
           season INTEGER NOT NULL, week INTEGER NOT NULL, payload TEXT, error TEXT NOT NULL,
           attempted_at TEXT NOT NULL, PRIMARY KEY(season,week)
         );
+        CREATE TABLE IF NOT EXISTS market_observations(
+          week_id TEXT NOT NULL, game_id INTEGER NOT NULL, feed TEXT NOT NULL,
+          observed_at TEXT NOT NULL, away_probability REAL NOT NULL, payload TEXT NOT NULL,
+          PRIMARY KEY(week_id,game_id,feed,observed_at)
+        );
+        CREATE TABLE IF NOT EXISTS market_provider(
+          id INTEGER PRIMARY KEY, attempted_at TEXT NOT NULL, remaining INTEGER, message TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pool_entries(
+          snapshot_id INTEGER PRIMARY KEY, week_id TEXT NOT NULL, entry_at TEXT NOT NULL, deadline TEXT NOT NULL
+        );
         """)
     db.chmod(0o600)
 
@@ -73,6 +85,9 @@ def validate(state):
     if not isinstance(games,list) or not 1 <= len(games) <= 16:
         raise ValueError("Enter between one and 16 games.")
     if state.get("mondayTotal") is not None and (type(state.get("mondayTotal")) is not int or not number(state.get("mondayTotal"),0,200)): raise ValueError("Invalid tiebreaker.")
+    if state.get("entryDeadline") is not None:
+        if not isinstance(state["entryDeadline"],str) or len(state["entryDeadline"])>40:raise ValueError("Invalid entry deadline.")
+        market_watch.dt(state["entryDeadline"])
     version=state.get("analysisVersion")
     if version is not None and (type(version) is not int or version!=1):
         raise ValueError("Unsupported analysis version.")
@@ -167,22 +182,41 @@ def forecast(games):
     for i,r in enumerate(sorted(rows,key=lambda x:-x["probability"])): r["points"]=len(rows)-i
     return rows
 
-def freeze(db, week_id, revision):
+def freeze(db, week_id, revision, submitted=False, instant=None):
     with connect(db) as conn:
         conn.execute("BEGIN IMMEDIATE")
         record=read_week(conn,week_id)
         if not record or record["revision"]!=revision: raise Conflict("Save your latest changes before creating a snapshot.")
-        state=record["state"]; t=datetime.now(timezone.utc)
+        state=record["state"]; t=instant or datetime.now(timezone.utc)
         if any(not data_pull.complete(g) for g in state["games"]) or state.get("mondayTotal") is None:
             raise ValueError("All three source forecasts, both market prices and the tiebreaker are needed before saving a forecast.")
         pregame=all(g.get("kickoff") and not g.get("winner") and datetime.fromisoformat(g["kickoff"].replace("Z","+00:00"))>t for g in state["games"])
+        deadline=market_watch.dt(state["entryDeadline"]) if state.get("entryDeadline") else None
+        first=min((market_watch.dt(g["kickoff"]) for g in state["games"] if g.get("kickoff")),default=None)
+        if submitted:
+            if not deadline:raise ValueError("Set your pool entry deadline first.")
+            prior=conn.execute("SELECT deadline FROM pool_entries WHERE week_id=? ORDER BY deadline LIMIT 1",(week_id,)).fetchone()
+            if prior and deadline>market_watch.dt(prior["deadline"]):raise ValueError("Cannot extend an existing recorded entry deadline.")
+            if not pregame or not first or t>=deadline or deadline>first:
+                raise ValueError("Record the entry before the declared deadline and the first kickoff; the deadline cannot follow the first game.")
         # Never alter a snapshot: actual outcomes stay in the week record.
         payload={"state":{**state,"games":[{**g,"winner":""} for g in state["games"]]},
                  "weights":WEIGHTS,"modelVersion":"0.1-60-25-15","predictions":forecast(state["games"])}
-        stamp=now()
+        # Store the comparison only if every slate game has a fresh valid named-book
+        # observation at this exact decision time. It never changes the baseline.
+        consensus=[]
+        for g in state["games"]:
+            obs=conn.execute("SELECT payload FROM market_observations WHERE week_id=? AND game_id=? AND feed='consensus' ORDER BY observed_at DESC LIMIT 1",(week_id,g["id"])).fetchone()
+            temp={**g,"marketIntel":{"consensus":{"last":json.loads(obs["payload"])}}} if obs else {}
+            consensus.append(market_watch.usable_consensus(temp,t))
+        if all(v is not None for v in consensus):
+            payload["consensusForecast"]=[{"id":g["id"],"market":v,"awayProbability":.60*v+.25*g["statLab"]/100+.15*g["ftt"]/100} for g,v in zip(state["games"],consensus)]
+        stamp=market_watch.stamp(t)
         cur=conn.execute("INSERT INTO snapshots(week_id,created_at,pregame,payload) VALUES(?,?,?,?)",
                          (week_id,stamp,int(pregame),json.dumps(payload,allow_nan=False)))
-        return {"id":cur.lastrowid,"createdAt":stamp,"pregame":pregame}
+        if submitted:
+            conn.execute("INSERT INTO pool_entries VALUES(?,?,?,?)",(cur.lastrowid,week_id,stamp,market_watch.stamp(deadline)))
+        return {"id":cur.lastrowid,"createdAt":stamp,"pregame":pregame,"submitted":bool(submitted)}
 
 class Conflict(Exception): pass
 
@@ -212,7 +246,15 @@ def refresh_data(db, request, gather=data_pull.gather, instant=None):
             if not data["fixtures"]:raise ValueError("No valid schedule for the new week.")
             state=data_pull.blank_week(y,w,data["fixtures"]);rev=0
         else:state=existing["state"];rev=existing["revision"]
+        # Source requests take time. Use completion time, not request start,
+        # when deciding whether a game is still pregame or recording an observation.
+        t=instant or datetime.now(timezone.utc)
+        with connect(db) as c:
+            consensus,provider_status=market_watch.provider(c,db,data["fixtures"],t,data_pull.team) if gather is data_pull.gather else ({},{"status":"not configured","detail":"Named-book provider not called for injected sources."})
+        t=instant or datetime.now(timezone.utc)
         state,n=data_pull.apply_refresh(state,data,t)
+        state["marketProvider"]=provider_status
+        with connect(db) as c:market_watch.observe(c,target,state,data["fixtures"],consensus,t)
         result=save_week(db,state,rev,allow_schedule=True)
         # Only outcomes are refreshed for previously stored weeks. Never reforecast them.
         skipped=[]
@@ -247,19 +289,23 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local_host(): return self.send_json({"error":"Local requests only."},403)
         u=urlsplit(self.path); q=parse_qs(u.query); key=q.get("id",[""])[0]
         try:
-            if u.path=="/api/health": return self.send_json({"app":"PickGuide","version":5})
+            if u.path=="/api/health": return self.send_json({"app":"PickGuide","version":6})
             with connect(self.db) as conn:
                 if u.path=="/api/learning":
                     season=int(q.get("season",[datetime.now().year])[0]);return self.send_json(learning.report(conn,season))
+                if u.path=="/api/market-config":
+                    return self.send_json({"configured":bool(market_watch.get_key(self.db))})
                 if u.path=="/api/weeks":
                     return self.send_json([dict(r) for r in conn.execute("SELECT id,label,revision,updated_at AS updatedAt FROM weeks ORDER BY id DESC")])
                 if u.path=="/api/week":
                     item=read_week(conn,key); return self.send_json(item or {"error":"Week not found."},200 if item else 404)
                 if u.path=="/api/snapshots":
-                    return self.send_json([dict(r) for r in conn.execute("SELECT id,created_at AS createdAt,pregame FROM snapshots WHERE week_id=? ORDER BY id DESC",(key,))])
+                    return self.send_json([dict(r) for r in conn.execute("SELECT s.id,s.created_at AS createdAt,s.pregame,CASE WHEN e.snapshot_id IS NULL THEN 0 ELSE 1 END AS submitted FROM snapshots s LEFT JOIN pool_entries e ON e.snapshot_id=s.id WHERE s.week_id=? ORDER BY s.id DESC",(key,))])
                 if u.path=="/api/snapshot":
                     row=conn.execute("SELECT * FROM snapshots WHERE id=?",(key,)).fetchone()
-                    if row: return self.send_json({"id":row["id"],"weekId":row["week_id"],"createdAt":row["created_at"],"pregame":bool(row["pregame"]),**json.loads(row["payload"])})
+                    if row:
+                        entry=conn.execute("SELECT * FROM pool_entries WHERE snapshot_id=?",(row["id"],)).fetchone()
+                        return self.send_json({"id":row["id"],"weekId":row["week_id"],"createdAt":row["created_at"],"pregame":bool(row["pregame"]),"submitted":bool(entry),"entryDeadline":entry["deadline"] if entry else None,**json.loads(row["payload"])})
                     return self.send_json({"error":"Snapshot not found."},404)
             assets={"/":"index.html","/index.html":"index.html","/model.mjs":"model.mjs","/data.mjs":"data.mjs","/app.mjs":"app.mjs","/analysis.mjs":"analysis.mjs","/profiles.mjs":"profiles.mjs","/context.mjs":"context.mjs"}
             if u.path not in assets: return self.send_json({"error":"Not found."},404)
@@ -292,8 +338,12 @@ class Handler(BaseHTTPRequestHandler):
                     with connect(self.db) as c:learning.capture_market(c,rows,t)
                     result=learning.backfill(self.db,rows,season,t,limit=6)
                 finally:refresh_lock.release()
+            elif self.path=="/api/market-config":
+                if not refresh_lock.acquire(blocking=False):raise Conflict("Wait for the current refresh.")
+                try:market_watch.set_key(self.db,body["key"]);result={"configured":bool(market_watch.get_key(self.db))}
+                finally:refresh_lock.release()
             elif self.path=="/api/snapshot":
-                result=freeze(self.db,body["weekId"],body["revision"])
+                result=freeze(self.db,body["weekId"],body["revision"],body.get("submitted") is True)
             else: return self.send_json({"error":"Not found."},404)
             self.send_json(result)
         except Conflict as e: self.send_json({"error":str(e)},409)

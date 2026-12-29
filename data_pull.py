@@ -2,6 +2,7 @@
 import csv, io, json, math, re, time, copy, statistics
 import injury_intelligence as intel
 import playoff_context
+import matchup_intelligence
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
@@ -13,7 +14,7 @@ from urllib.robotparser import RobotFileParser
 from zoneinfo import ZoneInfo
 
 ET=ZoneInfo("America/New_York")
-UA="PickGuide/0.5 (personal NFL analysis)"
+UA="PickGuide/0.6 (personal NFL analysis)"
 SCHEDULE="https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv"
 SCHEDULE_CDN="https://cdn.jsdelivr.net/gh/nflverse/nfldata@master/data/games.csv"
 RELEASE="https://github.com/nflverse/nflverse-data/releases/download/"
@@ -307,6 +308,7 @@ def gather(request_week, auto_week, fallback_week, fetch=checked_text, now=None,
     with ThreadPoolExecutor(max_workers=4) as pool:
         if schedule:
             jobs["stats"]=pool.submit(task,"stats",lambda:fetch(stats_url))
+            jobs["qbStats"]=pool.submit(task,"qbStats",lambda:matchup_intelligence.quarterback_stats(fetch(RELEASE+f"stats_player/stats_player_week_{y}.csv"),schedule,y,w,now,result_for,team))
         jobs["injuries"]=pool.submit(task,"injuries",lambda:parse_injuries(fetch(inj_url),y,w))
         if schedule:jobs["snaps"]=pool.submit(task,"snaps",lambda:intel.snap_usage(fetch(RELEASE+f"snap_counts/snap_counts_{y}.csv"),y,w,fixtures,schedule,team))
         # Only public HTML, one page per refresh; robot directives are checked on every request.
@@ -332,6 +334,8 @@ def gather(request_week, auto_week, fallback_week, fetch=checked_text, now=None,
     injury=results.get("injuries") or {}
     injury_intel=intel.collect(fixtures,y,w,now,injury,results.get("snaps") or {},NAMES,fetch,inj_url)
     playoff=playoff_context.assess(schedule,y,w,now,result_for)
+    form=matchup_intelligence.form(schedule,y,w,now,result_for)
+    qbs=results.get("qbStats") or {}
     ftt,ftt_pub=results.get("ftt") or ({}, "")
     powers,power_pub=results.get("power") or ({}, "")
     # Weather failure affects only its game, not odds and models.
@@ -345,7 +349,7 @@ def gather(request_week, auto_week, fallback_week, fetch=checked_text, now=None,
             except Exception:pass
     return {"target":target,"fixtures":fixtures,"schedule":schedule,"scheduleUrl":schedule_url,"models":models,"fslUrl":fsl_url,"fslPublished":fsl_pub,
         "ftt":ftt,"fttPublished":ftt_pub,"fttUrl":FTT+str(w),"profiles":profiles,"coverage":coverage,"gameCount":game_count,"statsUrl":stats_url,
-        "injuries":injury,"injuryIntel":injury_intel,"playoff":playoff,"injUrl":inj_url,"power":powers,"powerPublished":power_pub,"weather":weather_data,"errors":errors}
+        "injuries":injury,"injuryIntel":injury_intel,"playoff":playoff,"injUrl":inj_url,"power":powers,"powerPublished":power_pub,"weather":weather_data,"form":form,"qbs":qbs,"errors":errors}
 
 def published_at(value):
     if not value:return None
@@ -430,6 +434,16 @@ def apply_refresh(state,data,now=None):
             if p is not None and can_update(g,k,pub):
                 updated[k]+=1
                 if k not in overrides:g[k]=round(p,4);input_meta(g,k,g[k],url,pub,now)
+        # Opponent-adjusted form and observed quarterback contributions are context
+        # only; a missing new feed must not masquerade as current information.
+        if all(t in data.get("form",{}) for t in key):
+            g["recentForm"]={t:data["form"][t] for t in key}
+        elif g.get("recentForm"):g["recentFormRetained"]=True
+        if all(t in data.get("form",{}) for t in key):g.pop("recentFormRetained",None)
+        if r and data.get("qbs"):
+            g["quarterbackStats"]=matchup_intelligence.matchup_qb(r,data["qbs"])
+            g["quarterbackStatsAsOf"]=stamp(now);g.pop("quarterbackStatsRetained",None)
+        elif g.get("quarterbackStats"):g["quarterbackStatsRetained"]=True
         # Automatic evidence is separate from the user's editable pregame review.
         e=g.setdefault("autoEvidence",{})
         if r:
@@ -478,6 +492,7 @@ def apply_refresh(state,data,now=None):
     statuses["injuries"]["summary"]=f"{received}/{len(it)} · {pending} due later" if pending else f"{received}/{len(it)}"
     setstatus("weather",NWS,len(data["weather"]),len(active),f"{len(data['weather'])}/{len(active)} kickoff conditions available (indoor noted separately). Verify roofs and late forecast.")
     setstatus("power",FSL_TEAMS,len(data["power"]),32 if active else 0,errs.get("power","Opponent-adjusted statistical context."),data["powerPublished"])
+    setstatus("qbStats",RELEASE+f"stats_player/stats_player_week_{y}.csv",len(data.get("qbs",{})),32 if active else 0,errs.get("qbStats","Prior-week passing efficiency and recent quarterback appearances; contributors are not confirmed starters or backups."))
     # Latest Monday game, not an arbitrary final row. Preserve user's manual selection.
     monday=[g for g in active if when(g["kickoff"]).astimezone(ET).weekday()==0]
     if monday:

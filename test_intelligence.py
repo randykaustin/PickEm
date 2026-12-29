@@ -72,7 +72,7 @@ class LearningTests(unittest.TestCase):
             rows=[{'market':.9,'statLab':.1,'ftt':.1,'blend':.58,'wonAway':0,'points':1} for _ in range(16)]
             weeks.append({'rows':rows})
         r=learning.weight_review(weeks)
-        self.assertEqual(r['status'],'Candidate for approval');self.assertGreaterEqual(r['holdoutGames'],24)
+        self.assertEqual(r['status'],'Candidate for validation');self.assertGreaterEqual(r['holdoutGames'],24)
         self.assertEqual(learning.weight_review(weeks[:4])['status'],'Collecting evidence')
     def test_market_reference_not_learning(self):
         with tempfile.TemporaryDirectory() as tmp:
