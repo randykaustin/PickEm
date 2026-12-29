@@ -44,6 +44,14 @@ export function orderEntryRows(games, predictions, order='points-desc') {
     return chronological(a,b);
   });
 }
+// HTML data-* values are strings even when assigned numeric game IDs.
+export function applyEntryRowOrder(body, orderedGames) {
+  const rows = new Map([...body.children].map(row => [String(row.dataset.id), row]));
+  orderedGames.forEach((game,i)=>{
+    const row = rows.get(String(game.id));
+    if(row && body.children[i] !== row) body.insertBefore(row,body.children[i] || null);
+  });
+}
 export function expectedConfidencePoints(predictions, slateSize=predictions.length) {
   if (!predictions.length || predictions.length !== slateSize ||
       predictions.some(g => !Number.isFinite(g.probability) || !Number.isInteger(g.points))) return null;

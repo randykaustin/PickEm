@@ -1,4 +1,4 @@
-import {rank, riskLabel, evaluate, WEIGHTS, expectedConfidencePoints, orderEntryRows} from './model.mjs';
+import {rank, riskLabel, evaluate, WEIGHTS, expectedConfidencePoints, orderEntryRows, applyEntryRowOrder} from './model.mjs';
 import {snapshot} from './data.mjs';
 import {analyzePick, reviewFor, FACTORS, totalAnalysis, ANALYSIS_VERSION} from './analysis.mjs';
 import {enrichWeek} from './context.mjs';
@@ -80,11 +80,8 @@ function gradeFrozen(p){
   return {games:a.length,correct:a.filter(g=>g.pick===g.winner).length,marketCorrect:a.filter(g=>g.marketPick===g.winner).length,brier:brier('awayProbability'),marketBrier:brier('market')};
 }
 function reorderEntry(p){
-  const body=$('games');
-  const rows=new Map([...body.children].map(row=>[row.dataset.id,row]));
-  const order=orderEntryRows(view().games,p,entrySort);
   // Reuse existing rows and leave already-correct positions untouched.
-  order.forEach((g,i)=>{const row=rows.get(g.id);if(row&&body.children[i]!==row)body.insertBefore(row,body.children[i]||null)});
+  applyEntryRowOrder($('games'),orderEntryRows(view().games,p,entrySort));
   $('pointsHeading').setAttribute('aria-sort',entrySort==='kickoff'?'none':entrySort==='points-asc'?'ascending':'descending');
   $('dateHeading').setAttribute('aria-sort',entrySort==='kickoff'?'ascending':'none');
 }

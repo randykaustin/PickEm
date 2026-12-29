@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {noVig, predict, rank, riskLabel, evaluate, expectedConfidencePoints, orderEntryRows} from './model.mjs';
+import {noVig, predict, rank, riskLabel, evaluate, expectedConfidencePoints, orderEntryRows, applyEntryRowOrder} from './model.mjs';
 import {snapshot} from './data.mjs';
 test('normalizes symmetric odds',()=>assert.equal(noVig(-110,-110),.5));
 test('validates odds',()=>assert.throws(()=>noVig(0,-110)));
@@ -38,4 +38,25 @@ test('kickoff order and pending points are chronological, with pending last in b
   assert.deepEqual(orderEntryRows(games,p,'points-asc').map(g=>g.id),['c','b','a']);
   assert.deepEqual(orderEntryRows(games,[]).map(g=>g.id),['a','b','c']);
   assert.deepEqual(orderEntryRows(games,p.map(g=>({...g,points:null})),'points-asc').map(g=>g.id),['a','b','c']);
+});
+
+test('table rows with string dataset IDs actually move for numeric game IDs',()=>{
+  const games=structuredClone(snapshot.games), p=rank(games);
+  const rows=games.map(g=>({dataset:{id:String(g.id)},value:g.note}));
+  // Minimal tbody with HTML dataset coercion and DOM insertBefore move semantics.
+  const body={children:[...rows],moves:0,insertBefore(row,before){
+    if(row===before)return;
+    this.children.splice(this.children.indexOf(row),1);
+    const i=before===null?this.children.length:this.children.indexOf(before);
+    assert.ok(i>=0);this.children.splice(i,0,row);this.moves++;
+  }};
+  for(const mode of ['points-desc','points-asc','kickoff','points-desc']){
+    const target=orderEntryRows(games,p,mode);
+    applyEntryRowOrder(body,target);
+    assert.deepEqual(body.children.map(row=>Number(row.dataset.id)),target.map(g=>g.id));
+    assert.ok(body.children.every(row=>rows.includes(row)));
+    const moves=body.moves;applyEntryRowOrder(body,target);assert.equal(body.moves,moves);
+  }
+  assert.deepEqual(body.children.map(row=>p.find(g=>String(g.id)===row.dataset.id).points),Array.from({length:16},(_,i)=>16-i));
+  assert.ok(body.moves>0);
 });
