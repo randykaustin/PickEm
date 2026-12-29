@@ -1,10 +1,14 @@
 import {rank, riskLabel, evaluate, WEIGHTS} from './model.mjs';
 import {snapshot} from './data.mjs';
+import {analyzePick, reviewFor, FACTORS, totalAnalysis, ANALYSIS_VERSION} from './analysis.mjs';
+import {enrichWeek} from './context.mjs';
 const $=id=>document.getElementById(id);
 const format=p=>(100*p).toFixed(1)+'%';
 let state=structuredClone(snapshot), revision=0, local=false, frozen=null, weeks=[], saved=[];
 let dirty=false, saving=null, failed=false, busy=false;
+enrichWeek(state);
 const readOnly=()=>Boolean(frozen)||busy;
+function seedState(){const s=structuredClone(snapshot);enrichWeek(s);return s}
 function status(message){$('storage').textContent=message}
 function error(message=''){$('error').textContent=message}
 async function api(path,body){
@@ -71,8 +75,10 @@ function refresh(){
     $('risks').textContent=p.filter(g=>riskLabel(g)==='High').length;
     for(const g of p){
       const tr=$('games').querySelector('[data-id="'+g.id+'"]');
-      tr.querySelector('.pick').textContent=g.pick;tr.querySelector('.probability').textContent=format(g.probability);tr.querySelector('.points').textContent=g.points;
+      const pickButton=document.createElement('button');pickButton.type='button';pickButton.className='pick-link';pickButton.textContent=g.pick+' ';const why=document.createElement('span');why.textContent='Why? ↗';pickButton.append(why);pickButton.setAttribute('aria-label','Why pick '+g.pick+' in '+g.away+' at '+g.home+'?');pickButton.addEventListener('click',()=>showPick(g.id));tr.querySelector('.pick').replaceChildren(pickButton);tr.querySelector('.probability').textContent=format(g.probability);tr.querySelector('.points').textContent=g.points;
       const badge=document.createElement('span');const risk=riskLabel(g);badge.className='badge '+risk;badge.textContent=risk;tr.querySelector('.risk').replaceChildren(badge);
+      const original=view().games.find(x=>x.id===g.id);const review=analyzePick(original,g,view());
+      if(review.reviewRisk==='Adverse factor'){const flag=document.createElement('div');flag.className='muted';flag.textContent='Review flag';flag.title='Contextual adverse factor; click pick for details';tr.querySelector('.risk').append(flag);}
     }
     const grade=frozen?gradeFrozen(p):evaluate(state.games);
     $('performance').textContent=grade?`${frozen?(frozen.pregame?'Frozen pregame forecast':'Retrospective forecast'):'Working draft (not an immutable forecast)'} · Graded: ${grade.games} · Blend: ${grade.correct}/${grade.games} · Market: ${grade.marketCorrect}/${grade.games} · Brier: ${grade.brier.toFixed(4)} vs market ${grade.marketBrier.toFixed(4)} (lower is better).`:'Enter completed game winners in the working draft to grade the predictions.';
@@ -105,8 +111,9 @@ async function flush(){
 }
 async function loadWeek(id){
   const item=await api('week?id='+encodeURIComponent(id));
-  state=item.state;revision=item.revision;dirty=false;failed=false;frozen=null;
+  state=item.state;revision=item.revision;dirty=enrichWeek(state);failed=false;frozen=null;
   saved=await api('snapshots?id='+encodeURIComponent(id));status('Saved locally · SQLite');render();
+  if(dirty)await flush();
 }
 $('week').addEventListener('change',async()=>{const id=$('week').value;busy=true;renderSelectors();try{if(!await flush())return;await loadWeek(id)}catch(e){error(e.message)}finally{busy=false;render()}});
 $('saved').addEventListener('change',async()=>{const id=$('saved').value;busy=true;renderSelectors();try{if(!await flush())return;frozen=id?await api('snapshot?id='+encodeURIComponent(id)):null;error()}catch(e){error(e.message)}finally{busy=false;render()}});
@@ -143,12 +150,14 @@ $('file').addEventListener('change',async()=>{
     if(existing){
       const stored=await api('week?id='+encodeURIComponent(weekId));
       const archives=await api('snapshots?id='+encodeURIComponent(weekId));
-      if(weekId!==snapshot.weekId||stored.revision!==1||archives.length||JSON.stringify(stored.state)!==JSON.stringify(snapshot))
+      if(weekId!==snapshot.weekId||stored.revision!==1||archives.length||JSON.stringify(stored.state)!==JSON.stringify(seedState()))
         throw Error('This week already contains saved work. Import will not overwrite it.');
       if(!confirm('Replace the untouched Week 17 sample with your exported draft?'))return;
       expected=stored.revision;
     }
     const newState={weekId,label,asOf,sources:Array.isArray(sources)?sources:[],mondayTotal,games};
+    for(const k of ['analysisVersion','profileAsOf','profiles','profileSources','tiebreaker'])if(payload[k]!==undefined)newState[k]=payload[k];
+    enrichWeek(newState);
     await api('week',{state:newState,revision:expected});weeks=await api('weeks');await loadWeek(weekId);error();
   }catch(e){error(e.message)}finally{busy=false;render()}
 });
@@ -157,7 +166,7 @@ async function start(){
   try {
     const health=await api('health'); if(health.app!=='PickGuide')throw Error('Not a PickGuide server.');
     local=true;weeks=await api('weeks');
-    if(!weeks.length){await api('week',{state:structuredClone(snapshot),revision:0});weeks=await api('weeks')}
+    if(!weeks.length){await api('week',{state:seedState(),revision:0});weeks=await api('weeks')}
     await loadWeek(weeks[0].id);
   }catch(e){
     if(local){status('Local storage unavailable');error(e.message);busy=true;render()}
@@ -165,3 +174,105 @@ async function start(){
   }
 }
 start();
+
+// Analysis uses textContent for all imported/user-entered evidence.
+const dialog=$('analysisDialog'), body=$('analysisBody');
+function el(tag,text='',cls=''){const n=document.createElement(tag);n.textContent=text;if(cls)n.className=cls;return n}
+function append(parent,tag,text='',cls=''){const n=el(tag,text,cls);parent.append(n);return n}
+function link(parent,label,url){try{const u=new URL(url);if(!['http:','https:'].includes(u.protocol))return;const a=append(parent,'a',label);a.href=u.href;a.target='_blank';a.rel='noopener noreferrer'}catch{}}
+function bullet(parent,items){const l=append(parent,'ul');for(const x of items)append(l,'li',x);return l}
+function section(parent,title,items){const s=append(parent,'section');append(s,'h3',title);bullet(s,items);return s}
+function detail(title){const d=append(body,'details');append(d,'summary',title);return d}
+function openAnalysis(title,subtitle){$('analysisTitle').textContent=title;$('analysisSubtitle').textContent=subtitle;body.replaceChildren();if(!dialog.open)dialog.showModal();}
+function displayCard(p,a){
+  const card=append(body,'div','','decision');
+  for(const [label,value] of [['Pick',p.pick],['Estimated win chance',format(p.probability)],['Confidence points',String(p.points)]]){
+    const c=append(card,'div');append(c,'span',label,'muted');append(c,'strong',value);
+  }
+  const c=append(card,'div');append(c,'span','Model risk','muted');append(c,'span',a.baseRisk,'badge '+a.baseRisk);
+  append(body,'p',a.reviewRisk+' · '+a.reviewed+' of '+a.context.length+' contextual checks marked reviewed. '+(a.asOf?'Team stats as of '+a.asOf+'.':'No dated team profile recorded.'),'muted');
+}
+function showPick(id){
+  try{
+    const shown=view(),g=shown.games.find(x=>x.id===id),p=predictions().find(x=>x.id===id);
+    if(!g||!p)return;
+    const a=analyzePick(g,p,shown);
+    openAnalysis('Why '+p.pick+'?',g.away+' @ '+g.home+' · '+g.date+(frozen?' · Saved forecast':' · Working draft'));
+    displayCard(p,a);
+    const grid=append(body,'div','','reason-grid');
+    section(grid,'Why this pick',a.why);
+    section(grid,'What could go wrong',a.caution);
+    append(body,'h3','Forecast agreement');
+    const header=append(body,'div','','source-row muted');for(const k of ['Source','Pick chance','Weight',''])append(header,'span',k);
+    for(const s of a.signals){
+      const row=append(body,'div','','source-row');append(row,'span',s.name);append(row,'strong',format(s.probability));append(row,'span',format(s.weight));
+      const bar=append(row,'div','','bar'),fill=append(bar,'span');fill.style.width=(s.probability*100)+'%';
+    }
+    append(body,'p','Blend '+format(a.probability)+' · '+(a.marketDelta>=0?'+':'')+(100*a.marketDelta).toFixed(1)+' percentage points versus the no-vig market for '+p.pick+'. Sources are weighted, not assumed independent.','muted');
+    const stats=detail('Matchup evidence · '+(a.rows.length||'not recorded'));
+    append(stats,'p','Season statistics are screening indicators; overlapping metrics are not added into the probability or treated as independent evidence.','muted');
+    if(!a.rows.length)append(stats,'p','No recorded matchup metrics for this saved forecast.','muted');
+    for(const r of a.rows){
+      const row=append(stats,'div','','evidence-row');const h=append(row,'strong',r.title);
+      append(h,'span',r.favors?(r.favors===a.pick?'Supports '+a.pick:'Favors '+a.opponent):'No clear edge','favors '+(r.favors===a.opponent?'against':''));
+      append(row,'p',r.description);
+      for(const key of r.source.split(',')){const src=shown.profileSources?.[key];if(Array.isArray(src))link(row,src[0],src[1]);}
+    }
+    const context=detail('Pregame review · '+a.pending+' checks remaining');
+    append(context,'p','Preliminary information is not final verification. Record updates and the team affected; pending or missing information never counts as confirmation. Save changes to the working draft.','muted');
+    const draft=structuredClone(reviewFor(g));
+    for(const r of a.context){
+      const box=append(context,'div','','evidence-row');append(box,'strong',r.title);
+      if(readOnly()){
+        append(box,'p',r.status==='reviewed'?'Reviewed':r.status==='preliminary'?'Preliminary':'Pending','muted');
+        append(box,'p',r.note||'Not recorded');if(r.asOf)append(box,'p','As of '+r.asOf,'muted');if(r.source)link(box,'Source',r.source);continue;
+      }
+      const entry=draft[r.id], fields=append(box,'div','','evidence-grid');
+      const selectField=(label,key,opts)=>{const group=append(fields,'div');const l=append(group,'label',label);const s=append(l,'select');for(const [v,name] of opts)option(s,v,name);s.value=entry[key];s.addEventListener('change',()=>entry[key]=s.value)};
+      selectField('Status','status',[['pending','Pending'],['preliminary','Preliminary'],['reviewed','Reviewed']]);
+      selectField('Direction','effect',[['neutral','Neutral / uncertain'],[g.away,'Favors '+g.away],[g.home,'Favors '+g.home]]);
+      const n=append(box,'label','Evidence / finding');const area=append(n,'textarea');area.maxLength=1000;area.value=entry.note;area.addEventListener('input',()=>entry.note=area.value);
+      const x=append(box,'div','','evidence-grid');
+      const field=(label,key,type)=>{const l=append(x,'label',label);const input=append(l,'input');input.type=type;input.maxLength=500;input.value=entry[key];input.addEventListener('input',()=>entry[key]=input.value)};
+      field('Source URL','source','url');field('As of','asOf','date');
+      if(r.source)link(box,'Open recorded source',r.source);
+    }
+    if(!readOnly()){
+      const actions=append(context,'div','','panel-actions');const save=append(actions,'button','Save review','primary');const err=append(actions,'span','','evidence-error');
+      save.addEventListener('click',()=>{
+        for(const r of Object.values(draft)){
+          if(r.status==='reviewed'&&(!r.note.trim()||!r.asOf)){err.textContent='Reviewed checks require a finding and date.';return}
+          if(r.source){try{const u=new URL(r.source);if(!['https:','http:'].includes(u.protocol))throw Error()}catch{err.textContent='Use a valid HTTP(S) source URL.';return}}
+        }
+        const target=state.games.find(x=>x.id===id);if(!target||frozen)return;
+        target.review=draft;state.analysisVersion??=ANALYSIS_VERSION;changed();showPick(id);
+      });
+    }
+    append(body,'p','Analytical review v'+(shown.analysisVersion||'1')+' · Only the 60/25/15 blend determines the pick and confidence rank. Context is a review overlay, not a separately calibrated model.','muted');
+  }catch(e){error(e.message)}
+}
+function showTotal(){
+  const shown=view(),t=shown.tiebreaker||{},a=totalAnalysis(t);
+  openAnalysis('Monday total','Tiebreaker · '+(frozen?'Saved forecast':'Working draft'));
+  const card=append(body,'div','','decision');const c=append(card,'div');append(c,'span','Selected total','muted');append(c,'strong',String(shown.mondayTotal));
+  if(a){const d=append(card,'div');append(d,'span','Median source total','muted');append(d,'strong',String(a.median));append(body,'p','Source range '+a.low+'–'+a.high+' points. Median is a simple rule for this preliminary tiebreaker, not a validated scoring model.');}
+  else append(body,'p','No complete set of source totals was recorded. Enter all three to calculate a median.');
+  const draft={...t};const fields=append(body,'div','','evidence-grid');
+  for(const [key,title] of [['market','Market total'],['statLab','Football Stat Lab total'],['ftt','Fantasy Trade Target total']]){
+    const l=append(fields,'label',title+' ');const n=append(l,'input');n.type='number';n.min=0;n.max=200;n.step='.5';n.value=t[key]??'';n.disabled=readOnly();n.addEventListener('input',()=>draft[key]=n.value===''?null:Number(n.value));
+  }
+  append(body,'p','Check weather, starting quarterbacks, injuries, playoff incentives and final line movement before locking the tiebreaker.','muted');
+  const note=append(body,'textarea');note.value=t.note||'';note.maxLength=1000;note.rows=3;note.style.width='100%';note.disabled=readOnly();note.setAttribute('aria-label','Tiebreaker review note');note.addEventListener('input',()=>draft.note=note.value);
+  if(!readOnly()){
+    const actions=append(body,'div','','panel-actions');
+    for(const [label,useMedian] of [['Save totals',false],['Use median and save',true]]){
+      const b=append(actions,'button',label,useMedian?'primary':'');b.addEventListener('click',()=>{
+        const m=totalAnalysis(draft);if(!m){alert('Enter all three source totals between 0 and 200.');return}
+        state.tiebreaker={...draft,asOf:new Date().toISOString().slice(0,10)};state.analysisVersion??=ANALYSIS_VERSION;
+        if(useMedian){state.mondayTotal=m.median;$('total').value=m.median;}changed();showTotal();
+      });
+    }
+  }
+}
+$('closeAnalysis').addEventListener('click',()=>dialog.close());
+$('whyTotal').addEventListener('click',showTotal);

@@ -67,7 +67,7 @@ class StorageTests(unittest.TestCase):
         server,thread,base=start()
         try:
             self.assertEqual(request(base+"/api/health")["app"],"PickGuide")
-            for path in ("/","/app.mjs","/data.mjs","/model.mjs"):
+            for path in ("/","/app.mjs","/data.mjs","/model.mjs","/analysis.mjs","/profiles.mjs","/context.mjs"):
                 with urllib.request.urlopen(base+path,timeout=3) as r:self.assertEqual(r.status,200)
             with self.assertRaises(urllib.error.HTTPError) as e:
                 request(base+"/api/week",{"state":self.state,"revision":0},False)
@@ -85,6 +85,24 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(frozen["state"]["games"][0]["winner"],"")
             self.assertEqual(frozen["predictions"][0]["pick"],"CIN")
         finally: stop(server,thread)
+    def test_context_saved_and_frozen_independently(self):
+        self.state["analysisVersion"]=1
+        g=self.state["games"][0]
+        g["review"]={"qb":{"status":"reviewed","effect":"CIN","note":"Starter confirmed","source":"https://example.com","asOf":"2026-12-29"}}
+        self.state["profiles"]={"BAL":{"w":5,"l":9,"t":1,"pf":333,"pa":386}}
+        self.state["tiebreaker"]={"market":43,"statLab":44,"ftt":44}
+        save_week(self.db,self.state,0)
+        snap=freeze(self.db,"2026-W17",1)
+        g["review"]["qb"]["note"]="Updated after snapshot"
+        save_week(self.db,self.state,1)
+        with connect(self.db) as c:
+            data=json.loads(c.execute("SELECT payload FROM snapshots WHERE id=?",(snap["id"],)).fetchone()[0])
+            self.assertEqual(data["state"]["games"][0]["review"]["qb"]["note"],"Starter confirmed")
+            self.assertEqual(data["state"]["profiles"]["BAL"]["pf"],333)
+            self.assertEqual(data["state"]["tiebreaker"]["market"],43)
+            self.assertEqual(read_week(c,"2026-W17")["state"]["games"][0]["review"]["qb"]["note"],"Updated after snapshot")
+        g["review"]["qb"]["asOf"]=""
+        with self.assertRaises(ValueError):save_week(self.db,self.state,2)
     def test_past_game_not_pregame(self):
         self.state["games"][0]["kickoff"]=(datetime.now(timezone.utc)-timedelta(days=2)).isoformat()
         save_week(self.db,self.state,0)

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -61,6 +62,24 @@ def validate(state):
     if not isinstance(games,list) or not 1 <= len(games) <= 16:
         raise ValueError("Enter between one and 16 games.")
     if type(state.get("mondayTotal")) is not int or not number(state.get("mondayTotal"),0,200): raise ValueError("Invalid tiebreaker.")
+    version=state.get("analysisVersion")
+    if version is not None and (type(version) is not int or version!=1):
+        raise ValueError("Unsupported analysis version.")
+    profiles=state.get("profiles",{})
+    if not isinstance(profiles,dict) or len(profiles)>32: raise ValueError("Invalid team statistics.")
+    for team,profile in profiles.items():
+        if not isinstance(team,str) or not isinstance(profile,dict): raise ValueError("Invalid team profile.")
+        for key in ("w","l","t","pf","pa","turnover","sacks","epa","giveaways","sacksAllowed","passYards","rushYards","passAllowed","rushAllowed"):
+            if key in profile and not number(profile[key],-10000,10000): raise ValueError("Invalid team statistic.")
+        for key in ("home","road","last5"):
+            if key in profile and (not isinstance(profile[key],str) or not re.fullmatch(r"\d{1,2}-\d{1,2}-\d{1,2}",profile[key])): raise ValueError("Invalid record.")
+    ps=state.get("profileSources",{})
+    if not isinstance(ps,dict) or any(not isinstance(v,list) or len(v)!=2 or not all(isinstance(x,str) for x in v) for v in ps.values()):
+        raise ValueError("Invalid statistical sources.")
+    total=state.get("tiebreaker",{})
+    if not isinstance(total,dict) or any(k in total and total[k] is not None and not number(total[k],0,200) for k in ("market","statLab","ftt")):
+        raise ValueError("Invalid tiebreaker evidence.")
+    if not isinstance(total.get("note",""),str) or len(total.get("note",""))>1000: raise ValueError("Invalid tiebreaker note.")
     ids = set()
     for g in games:
         if not isinstance(g,dict) or type(g.get("id")) is not int or g["id"] < 1 or g["id"] in ids:
@@ -75,6 +94,19 @@ def validate(state):
             if not number(g.get(k),0,100): raise ValueError("Invalid probability.")
         if g.get("winner","") not in ("",g["away"],g["home"]): raise ValueError("Invalid game winner.")
         if not isinstance(g.get("note",""),str) or len(g.get("note",""))>2000: raise ValueError("Invalid review note.")
+        review=g.get("review",{})
+        if not isinstance(review,dict) or len(review)>11: raise ValueError("Invalid analysis review.")
+        for key,item in review.items():
+            if key not in ("qb","injuries","matchup","trenches","turnovers","form","motivation","situational","weather","market","final") or not isinstance(item,dict):
+                raise ValueError("Invalid review factor.")
+            if item.get("status") not in ("pending","preliminary","reviewed") or item.get("effect") not in ("neutral",g["away"],g["home"]):
+                raise ValueError("Invalid review status or direction.")
+            for field,limit in (("note",1000),("source",500),("asOf",10)):
+                if not isinstance(item.get(field,""),str) or len(item.get(field,""))>limit: raise ValueError("Invalid review evidence.")
+            if item.get("source") and urlsplit(item["source"]).scheme not in ("http","https"): raise ValueError("Invalid evidence URL.")
+            if item.get("asOf"): datetime.strptime(item["asOf"],"%Y-%m-%d")
+            if item["status"]=="reviewed" and (not item.get("note","").strip() or not item.get("asOf")):
+                raise ValueError("Reviewed checks need a dated finding.")
         if g.get("kickoff"):
             dt=datetime.fromisoformat(g["kickoff"].replace("Z","+00:00"))
             if dt.tzinfo is None: raise ValueError("Kickoff needs a timezone.")
@@ -150,7 +182,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local_host(): return self.send_json({"error":"Local requests only."},403)
         u=urlsplit(self.path); q=parse_qs(u.query); key=q.get("id",[""])[0]
         try:
-            if u.path=="/api/health": return self.send_json({"app":"PickGuide","version":2})
+            if u.path=="/api/health": return self.send_json({"app":"PickGuide","version":3})
             with connect(self.db) as conn:
                 if u.path=="/api/weeks":
                     return self.send_json([dict(r) for r in conn.execute("SELECT id,label,revision,updated_at AS updatedAt FROM weeks ORDER BY id DESC")])
@@ -162,7 +194,7 @@ class Handler(BaseHTTPRequestHandler):
                     row=conn.execute("SELECT * FROM snapshots WHERE id=?",(key,)).fetchone()
                     if row: return self.send_json({"id":row["id"],"weekId":row["week_id"],"createdAt":row["created_at"],"pregame":bool(row["pregame"]),**json.loads(row["payload"])})
                     return self.send_json({"error":"Snapshot not found."},404)
-            assets={"/":"index.html","/index.html":"index.html","/model.mjs":"model.mjs","/data.mjs":"data.mjs","/app.mjs":"app.mjs"}
+            assets={"/":"index.html","/index.html":"index.html","/model.mjs":"model.mjs","/data.mjs":"data.mjs","/app.mjs":"app.mjs","/analysis.mjs":"analysis.mjs","/profiles.mjs":"profiles.mjs","/context.mjs":"context.mjs"}
             if u.path not in assets: return self.send_json({"error":"Not found."},404)
             p=APP/assets[u.path]; data=p.read_bytes()
             self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8" if p.suffix==".html" else "text/javascript; charset=utf-8")
@@ -223,10 +255,29 @@ def launch(port,db):
                 if code: subprocess.Popen(["xdg-open",url],stdout=log,stderr=log,start_new_session=True)
             except subprocess.TimeoutExpired: pass
 
+def stop_installed(port,db):
+    """Restart only the exact installed local server, never another service."""
+    if not health(port): return
+    installed=(DATA/"app/local_app.py").resolve()
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit(): continue
+        try:
+            if proc.stat().st_uid!=os.getuid(): continue
+            argv=[os.fsdecode(x) for x in (proc/"cmdline").read_bytes().split(b"\0") if x]
+            if len(argv)<7 or Path(argv[1]).resolve()!=installed or argv[2:]!=["--serve","--port",str(port),"--db",str(db)]: continue
+            os.kill(int(proc.name),signal.SIGTERM)
+            for _ in range(50):
+                if not health(port): return
+                time.sleep(.1)
+            raise RuntimeError("Installed server is still running. Close PickGuide and retry.")
+        except (FileNotFoundError,ProcessLookupError,PermissionError): continue
+    raise RuntimeError("A PickGuide service is active but was not recognized as this installation. Stop it before updating.")
+
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
-    parser.add_argument("--serve",action="store_true");parser.add_argument("--port",type=int,default=PORT)
+    parser.add_argument("--stop-installed",action="store_true");parser.add_argument("--serve",action="store_true");parser.add_argument("--port",type=int,default=PORT)
     parser.add_argument("--db",type=Path,default=DATA/"pickguide.sqlite3")
     opts=parser.parse_args()
-    if opts.serve: serve(opts.port,opts.db)
+    if opts.stop_installed: stop_installed(opts.port,opts.db)
+    elif opts.serve: serve(opts.port,opts.db)
     else: launch(opts.port,opts.db)

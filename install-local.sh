@@ -9,7 +9,10 @@ apps="$share/applications"
 command -v python3 >/dev/null || { echo "Python 3 is required."; exit 1; }
 install -d -m 700 "$share/pickguide" "$dest"
 install -d "$bin" "$apps"
-for file in local_app.py index.html data.mjs model.mjs app.mjs; do
+# Stop the previous installed server so it will serve the new modules on relaunch.
+# The caller should close the app window and finish saving before upgrading.
+python3 "$src/local_app.py" --stop-installed
+for file in local_app.py index.html data.mjs model.mjs app.mjs analysis.mjs profiles.mjs context.mjs; do
   install -m 644 "$src/$file" "$dest/$file"
 done
 # A wrapper resolves the XDG data directory each time.
