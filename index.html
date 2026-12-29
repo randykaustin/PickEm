@@ -18,7 +18,7 @@ td.pick{font-weight:750}input,select,button{font:inherit;border:1px solid #b9c8d
 </style>
 </head>
 <body><main>
-<header><div><h1>PickGuide</h1><p class="muted">NFL straight-up decision support · Starter prototype</p></div><div id="snapshot" class="muted"></div></header>
+<header><div><h1>PickGuide</h1><p class="muted">NFL straight-up decision support · Local edition</p></div><div><div id="snapshot" class="muted"></div><div id="storage" class="muted" role="status">Connecting to local storage…</div></div></header>
 <section class="cards" aria-label="Model summary">
 <div class="card"><span class="muted">Expected wins</span><strong id="expected">—</strong></div>
 <div class="card"><span class="muted">Market disagreements</span><strong id="differences">—</strong></div>
@@ -26,59 +26,19 @@ td.pick{font-weight:750}input,select,button{font:inherit;border:1px solid #b9c8d
 <div class="card"><label class="muted" for="total">Monday total</label><br><input id="total" type="number" min="0" max="200" aria-label="Monday tiebreaker total"></div>
 </section>
 <section class="panel">
-<h2>Week 17 entry sheet</h2>
+<h2>Pick’em entry sheet</h2>
 <p class="muted">60% no-vig market · 25% Football Stat Lab · 15% Fantasy Trade Target. Edit odds and away-team model probabilities; confidence points recalculate. Notes are qualitative, not automatic adjustments.</p>
-<div class="actions"><button id="reset">Reset snapshot</button><button id="download" class="primary">Export picks &amp; inputs</button><span id="error" class="error" role="alert"></span></div>
+<div class="actions">
+<label for="week">Week</label><select id="week"></select>
+<label for="saved">Forecast</label><select id="saved"><option value="">Working draft</option></select>
+<button id="freeze" class="primary">Save forecast snapshot</button>
+<button id="download">Export JSON</button>
+<button id="import">Import JSON</button><input type="file" id="file" accept="application/json,.json" hidden>
+<span id="error" class="error" role="alert"></span></div>
+<p class="muted" id="forecastStatus">Working draft</p>
 <div class="tablewrap"><table><thead><tr><th>Date</th><th>Matchup</th><th>Away odds</th><th>Home odds</th><th>Stat Lab<br>away %</th><th>FTT<br>away %</th><th>Pick</th><th>Win %</th><th>Points</th><th>Risk</th><th>Review note</th><th>Result</th></tr></thead><tbody id="games"></tbody></table></div>
 </section>
 <section class="panel"><h2>Performance check</h2><p id="performance" class="muted">Enter completed game winners to compare the blend with market-only selections and Brier scores.</p></section>
-<section class="panel sources"><h2>Snapshot sources</h2><p class="muted">Manual inputs only. No live data feed or automatic wagering. Do not modify predictions after kickoff when grading performance.</p><div id="sources"></div></section>
+<section class="panel sources"><h2>Snapshot sources</h2><p class="muted">Manual inputs only; no live data feed or automatic wagering. Save a forecast snapshot before kickoff to keep original predictions separate from results.</p><div id="sources"></div></section>
 </main>
-<script type="module">
-import {rank, riskLabel, evaluate, WEIGHTS} from './model.mjs';
-import {snapshot} from './data.mjs';
-const $=id=>document.getElementById(id);
-let state=structuredClone(snapshot);
-const format=p=>(100*p).toFixed(1)+'%';
-function render(){
-  $('snapshot').textContent=state.label;
-  $('total').value=state.mondayTotal;
-  $('games').replaceChildren();
-  for(const g of state.games){
-    const tr=document.createElement('tr');tr.dataset.id=g.id;
-    const cell=(value)=>{const td=document.createElement('td');if(value instanceof Node)td.append(value);else td.textContent=value;tr.append(td);return td};
-    cell(g.date);cell(g.away+' @ '+g.home);
-    for(const field of ['awayOdds','homeOdds','statLab','ftt']){
-      const input=document.createElement('input');input.type='number';input.step='1';input.value=g[field];input.setAttribute('aria-label',g.away+' at '+g.home+' '+field);
-      if(field==='statLab'||field==='ftt'){input.min=0;input.max=100}
-      input.addEventListener('change',()=>{g[field]=input.value===''?NaN:Number(input.value);refresh()});cell(input);
-    }
-    for(const key of ['pick','probability','points','risk']){const td=cell('—');td.className=key}
-    const note=document.createElement('input');note.className='note';note.value=g.note;note.setAttribute('aria-label',g.away+' at '+g.home+' review note');note.addEventListener('change',()=>{g.note=note.value});cell(note);
-    const result=document.createElement('select');result.setAttribute('aria-label',g.away+' at '+g.home+' result');for(const team of ['',g.away,g.home]){const opt=document.createElement('option');opt.value=team;opt.textContent=team||'Pending';result.append(opt)}result.value=g.winner;result.addEventListener('change',()=>{g.winner=result.value;refresh()});cell(result);
-    $('games').append(tr);
-  }
-  refresh();
-}
-function refresh(){
-  try{
-    const predictions=rank(state.games);$('error').textContent='';
-    $('expected').textContent=predictions.reduce((n,g)=>n+g.probability,0).toFixed(2)+' / '+predictions.length;
-    $('differences').textContent=predictions.filter(g=>g.pick!==g.marketPick).length;
-    $('risks').textContent=predictions.filter(g=>riskLabel(g)==='High').length;
-    for(const g of predictions){
-      const tr=$('games').querySelector('[data-id="'+g.id+'"]');
-      tr.querySelector('.pick').textContent=g.pick;tr.querySelector('.probability').textContent=format(g.probability);
-      tr.querySelector('.points').textContent=g.points;
-      const badge=document.createElement('span');const risk=riskLabel(g);badge.className='badge '+risk;badge.textContent=risk;tr.querySelector('.risk').replaceChildren(badge);
-    }
-    const grade=evaluate(state.games);$('performance').textContent=grade?`Graded: ${grade.games} · Blend: ${grade.correct}/${grade.games} · Market: ${grade.marketCorrect}/${grade.games} · Brier: ${grade.brier.toFixed(4)} vs market ${grade.marketBrier.toFixed(4)} (lower is better).`:'Enter completed game winners to compare the blend with market-only selections and Brier scores.';
-    $('download').disabled=false;
-  }catch(e){$('error').textContent=e.message;$('download').disabled=true;for(const id of ['expected','differences','risks'])$(id).textContent='—';for(const td of document.querySelectorAll('#games .pick,#games .probability,#games .points,#games .risk'))td.textContent='—';$('performance').textContent='Resolve invalid inputs to grade.'}
-}
-$('total').addEventListener('change',()=>{state.mondayTotal=Number($('total').value)});
-$('reset').addEventListener('click',()=>{state=structuredClone(snapshot);render()});
-$('download').addEventListener('click',()=>{if(!$('total').checkValidity())return;const data={...state,weights:WEIGHTS,predictions:rank(state.games),exportedAt:new Date().toISOString()};const link=document.createElement('a');link.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));link.download='pickguide-week17.json';link.click();URL.revokeObjectURL(link.href)});
-for(const [label,url] of snapshot.sources){const a=document.createElement('a');a.textContent=label;a.href=url;a.target='_blank';a.rel='noopener';$('sources').append(a)}
-render();
-</script></body></html>
+<script type="module" src="./app.mjs"></script></body></html>

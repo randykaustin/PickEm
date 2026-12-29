@@ -1,6 +1,7 @@
 // Preliminary Week 17 snapshot captured Dec 29, 2026 (not live).
 // Each model input is away-team win probability, including when the model favors home.
 export const snapshot = {
+  weekId: "2026-W17",
   label: "2026 Week 17 • Dec 29 snapshot",
   asOf: "2026-12-29",
   sources: [
@@ -26,5 +27,10 @@ export const snapshot = {
     ["Jan 3","PHI","SF",800,-1450,14,14,"Check San Francisco's injury report."],
     ["Jan 3","DEN","NE",-162,137,61,53,"Division race; road game."],
     ["Jan 4","HOU","GB",156,-190,45,36,"Green Bay could be eliminated before kickoff; weather."]
-  ].map(([date,away,home,awayOdds,homeOdds,statLab,ftt,note],i)=>({id:i+1,date,away,home,awayOdds,homeOdds,statLab,ftt,note,winner:""}))
+  ].map(([date,away,home,awayOdds,homeOdds,statLab,ftt,note],i)=>({id:i+1,date,away,home,awayOdds,homeOdds,statLab,ftt,note,winner:"", kickoff: [
+    "2026-12-31T20:15:00-05:00","2027-01-02T16:30:00-05:00","2027-01-02T20:00:00-05:00",
+    ...Array(8).fill("2027-01-03T13:00:00-05:00"),
+    "2027-01-03T16:05:00-05:00","2027-01-03T16:25:00-05:00","2027-01-03T16:25:00-05:00",
+    "2027-01-03T20:20:00-05:00","2027-01-04T20:15:00-05:00"
+  ][i]}))
 };

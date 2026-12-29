@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""PickGuide's local-only HTTP server and SQLite store (Python standard library)."""
+import argparse
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import urlopen
+
+APP = Path(__file__).resolve().parent
+DATA = Path(os.environ.get("PICKGUIDE_DATA_DIR", Path(os.environ.get("XDG_DATA_HOME", Path.home()/".local/share"))/"pickguide"))
+PORT = 8765
+WEIGHTS = {"market": .60, "statLab": .25, "ftt": .15}
+MAX_BODY = 1024 * 1024
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+def connect(db):
+    conn = sqlite3.connect(db, timeout=10)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def initialize(db):
+    db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with connect(db) as conn:
+        conn.executescript("""
+        CREATE TABLE IF NOT EXISTS weeks(
+          id TEXT PRIMARY KEY, label TEXT NOT NULL, state TEXT NOT NULL,
+          revision INTEGER NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS snapshots(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, week_id TEXT NOT NULL,
+          created_at TEXT NOT NULL, pregame INTEGER NOT NULL, payload TEXT NOT NULL
+        );
+        """)
+    db.chmod(0o600)
+
+def number(v, low, high):
+    return type(v) in (int,float) and math.isfinite(v) and low <= v <= high
+
+def validate(state):
+    if not isinstance(state, dict): raise ValueError("Invalid week data.")
+    week = state.get("weekId")
+    if not isinstance(week,str) or not re.fullmatch(r"20\d{2}-W(?:0[1-9]|1[0-8])",week):
+        raise ValueError("Use a week ID such as 2026-W17 (regular season).")
+    if not isinstance(state.get("label"),str) or not 1 <= len(state["label"]) <= 120:
+        raise ValueError("A week label is required.")
+    sources=state.get("sources",[])
+    if not isinstance(sources,list) or any(not isinstance(x,list) or len(x)!=2 or any(not isinstance(v,str) for v in x) for x in sources): raise ValueError("Invalid source list.")
+    games = state.get("games")
+    if not isinstance(games,list) or not 1 <= len(games) <= 16:
+        raise ValueError("Enter between one and 16 games.")
+    if type(state.get("mondayTotal")) is not int or not number(state.get("mondayTotal"),0,200): raise ValueError("Invalid tiebreaker.")
+    ids = set()
+    for g in games:
+        if not isinstance(g,dict) or type(g.get("id")) is not int or g["id"] < 1 or g["id"] in ids:
+            raise ValueError("Each game must have a unique positive integer ID.")
+        ids.add(g["id"])
+        if any(not isinstance(g.get(k),str) or not 1<=len(g[k])<=20 for k in ("date","away","home")):
+            raise ValueError("A date and two teams are required.")
+        if g["away"] == g["home"]: raise ValueError("A team cannot play itself.")
+        for k in ("awayOdds","homeOdds"):
+            if not number(g.get(k),-100000,100000) or abs(g[k])<100: raise ValueError("Invalid American odds.")
+        for k in ("statLab","ftt"):
+            if not number(g.get(k),0,100): raise ValueError("Invalid probability.")
+        if g.get("winner","") not in ("",g["away"],g["home"]): raise ValueError("Invalid game winner.")
+        if not isinstance(g.get("note",""),str) or len(g.get("note",""))>2000: raise ValueError("Invalid review note.")
+        if g.get("kickoff"):
+            dt=datetime.fromisoformat(g["kickoff"].replace("Z","+00:00"))
+            if dt.tzinfo is None: raise ValueError("Kickoff needs a timezone.")
+    return state
+
+def read_week(conn, id):
+    row = conn.execute("SELECT * FROM weeks WHERE id=?",(id,)).fetchone()
+    if not row: return None
+    return {"state":json.loads(row["state"]), "revision":row["revision"], "updatedAt":row["updated_at"]}
+
+def save_week(db, state, revision):
+    validate(state)
+    with connect(db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing=read_week(conn,state["weekId"])
+        if (existing is None and revision != 0) or (existing and existing["revision"] != revision):
+            raise Conflict("This week changed elsewhere. Reload before saving.")
+        if existing:
+            # Prevent accidental fixture identity changes and mismatched grading.
+            prior=[(g["id"],g["away"],g["home"],g.get("kickoff")) for g in existing["state"]["games"]]
+            after=[(g["id"],g["away"],g["home"],g.get("kickoff")) for g in state["games"]]
+            if prior != after: raise ValueError("Existing fixtures cannot be replaced; create a new week.")
+        stamp=now(); new=revision+1
+        conn.execute("INSERT INTO weeks VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET label=excluded.label,state=excluded.state,revision=excluded.revision,updated_at=excluded.updated_at",
+                     (state["weekId"],state["label"],json.dumps(state,allow_nan=False),new,stamp))
+        return {"revision":new,"updatedAt":stamp}
+
+def implied(odds):
+    return -odds/(-odds+100) if odds<0 else 100/(100+odds)
+
+def forecast(games):
+    rows=[]
+    for g in games:
+        a=implied(g["awayOdds"]); h=implied(g["homeOdds"]); market=a/(a+h)
+        stat=g["statLab"]/100; ftt=g["ftt"]/100
+        p=.6*market+.25*stat+.15*ftt
+        rows.append({"id":g["id"],"away":g["away"],"home":g["home"],"market":market,"awayProbability":p,
+                     "pick":g["away"] if p>=.5 else g["home"],"marketPick":g["away"] if market>=.5 else g["home"],
+                     "probability":max(p,1-p),"modelDisagreement":(stat>=.5)!=(ftt>=.5) or (market>=.5)!=(stat>=.5),
+                     "modelSpread":max(market,stat,ftt)-min(market,stat,ftt)})
+    for i,r in enumerate(sorted(rows,key=lambda x:-x["probability"])): r["points"]=len(rows)-i
+    return rows
+
+def freeze(db, week_id, revision):
+    with connect(db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        record=read_week(conn,week_id)
+        if not record or record["revision"]!=revision: raise Conflict("Save your latest changes before creating a snapshot.")
+        state=record["state"]; t=datetime.now(timezone.utc)
+        pregame=all(g.get("kickoff") and not g.get("winner") and datetime.fromisoformat(g["kickoff"].replace("Z","+00:00"))>t for g in state["games"])
+        # Never alter a snapshot: actual outcomes stay in the week record.
+        payload={"state":{**state,"games":[{**g,"winner":""} for g in state["games"]]},
+                 "weights":WEIGHTS,"modelVersion":"0.1-60-25-15","predictions":forecast(state["games"])}
+        stamp=now()
+        cur=conn.execute("INSERT INTO snapshots(week_id,created_at,pregame,payload) VALUES(?,?,?,?)",
+                         (week_id,stamp,int(pregame),json.dumps(payload,allow_nan=False)))
+        return {"id":cur.lastrowid,"createdAt":stamp,"pregame":pregame}
+
+class Conflict(Exception): pass
+
+class Handler(BaseHTTPRequestHandler):
+    db=None
+    def log_message(self, fmt, *args):
+        # Local server; never log request bodies.
+        super().log_message(fmt,*args)
+    def send_json(self, obj, status=200):
+        raw=json.dumps(obj,allow_nan=False).encode()
+        self.send_response(status); self.send_header("Content-Type","application/json"); self.send_header("Content-Length",str(len(raw)))
+        self.send_header("Cache-Control","no-store"); self.send_header("X-Content-Type-Options","nosniff"); self.end_headers(); self.wfile.write(raw)
+    def local_host(self):
+        return self.headers.get("Host","") in {f"127.0.0.1:{self.server.server_port}",f"localhost:{self.server.server_port}"}
+    def do_GET(self):
+        if not self.local_host(): return self.send_json({"error":"Local requests only."},403)
+        u=urlsplit(self.path); q=parse_qs(u.query); key=q.get("id",[""])[0]
+        try:
+            if u.path=="/api/health": return self.send_json({"app":"PickGuide","version":2})
+            with connect(self.db) as conn:
+                if u.path=="/api/weeks":
+                    return self.send_json([dict(r) for r in conn.execute("SELECT id,label,revision,updated_at AS updatedAt FROM weeks ORDER BY id DESC")])
+                if u.path=="/api/week":
+                    item=read_week(conn,key); return self.send_json(item or {"error":"Week not found."},200 if item else 404)
+                if u.path=="/api/snapshots":
+                    return self.send_json([dict(r) for r in conn.execute("SELECT id,created_at AS createdAt,pregame FROM snapshots WHERE week_id=? ORDER BY id DESC",(key,))])
+                if u.path=="/api/snapshot":
+                    row=conn.execute("SELECT * FROM snapshots WHERE id=?",(key,)).fetchone()
+                    if row: return self.send_json({"id":row["id"],"weekId":row["week_id"],"createdAt":row["created_at"],"pregame":bool(row["pregame"]),**json.loads(row["payload"])})
+                    return self.send_json({"error":"Snapshot not found."},404)
+            assets={"/":"index.html","/index.html":"index.html","/model.mjs":"model.mjs","/data.mjs":"data.mjs","/app.mjs":"app.mjs"}
+            if u.path not in assets: return self.send_json({"error":"Not found."},404)
+            p=APP/assets[u.path]; data=p.read_bytes()
+            self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8" if p.suffix==".html" else "text/javascript; charset=utf-8")
+            self.send_header("Content-Length",str(len(data))); self.send_header("Cache-Control","no-store"); self.send_header("X-Content-Type-Options","nosniff")
+            self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'")
+            self.end_headers(); self.wfile.write(data)
+        except Exception as e: self.send_json({"error":"Unable to read local data: "+str(e)},500)
+    def do_POST(self):
+        host=self.headers.get("Host","")
+        if not self.local_host() or self.headers.get("Origin")!=f"http://{host}" or self.headers.get("X-PickGuide")!="local":
+            return self.send_json({"error":"Local same-origin requests only."},403)
+        try:
+            length=int(self.headers.get("Content-Length",0))
+            if not 0<length<=MAX_BODY: raise ValueError("Invalid request size.")
+            body=json.loads(self.rfile.read(length))
+            if self.path=="/api/week":
+                result=save_week(self.db,body["state"],body["revision"])
+            elif self.path=="/api/snapshot":
+                result=freeze(self.db,body["weekId"],body["revision"])
+            else: return self.send_json({"error":"Not found."},404)
+            self.send_json(result)
+        except Conflict as e: self.send_json({"error":str(e)},409)
+        except (ValueError,KeyError,TypeError) as e: self.send_json({"error":str(e)},400)
+        except Exception as e: self.send_json({"error":"Unable to save local data: "+str(e)},500)
+
+def serve(port,db):
+    initialize(db); Handler.db=db
+    with ThreadingHTTPServer(("127.0.0.1",port),Handler) as server:
+        print(f"PickGuide running at http://127.0.0.1:{port}/",flush=True)
+        server.serve_forever()
+
+def health(port):
+    try:
+        with urlopen(f"http://127.0.0.1:{port}/api/health",timeout=.5) as r:
+            return json.load(r).get("app")=="PickGuide"
+    except Exception: return False
+
+def launch(port,db):
+    import fcntl
+    DATA.mkdir(parents=True,exist_ok=True,mode=0o700)
+    with (DATA/"launch.lock").open("w") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        if not health(port):
+            with (DATA/"server.log").open("a") as log:
+                subprocess.Popen([sys.executable,str(Path(__file__).resolve()),"--serve","--port",str(port),"--db",str(db)],stdout=log,stderr=log,start_new_session=True)
+            for _ in range(60):
+                if health(port): break
+                time.sleep(.1)
+            else: raise RuntimeError("Could not start PickGuide. See "+str(DATA/"server.log"))
+    url=f"http://127.0.0.1:{port}/"
+    browser=next((shutil.which(x) for x in ("chromium","chromium-browser","google-chrome","google-chrome-stable") if shutil.which(x)),None)
+    cmd=[browser,f"--app={url}"] if browser else ["xdg-open",url]
+    with (DATA/"launcher.log").open("a") as log:
+        process=subprocess.Popen(cmd,stdout=log,stderr=log,start_new_session=True)
+        if browser:
+            try:
+                code=process.wait(timeout=1)
+                if code: subprocess.Popen(["xdg-open",url],stdout=log,stderr=log,start_new_session=True)
+            except subprocess.TimeoutExpired: pass
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--serve",action="store_true");parser.add_argument("--port",type=int,default=PORT)
+    parser.add_argument("--db",type=Path,default=DATA/"pickguide.sqlite3")
+    opts=parser.parse_args()
+    if opts.serve: serve(opts.port,opts.db)
+    else: launch(opts.port,opts.db)
