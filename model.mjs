@@ -30,6 +30,20 @@ export function rank(games) {
   const points = new Map(sorted.map((g,i) => [g.id, sorted.length-i]));
   return predictions.map(g => ({...g, points: points.get(g.id)}));
 }
+// Presentation only: never change the assigned confidence points or the stored slate.
+export function orderEntryRows(games, predictions, order='points-desc') {
+  const byId = new Map(predictions.map(p => [p.id, p.points]));
+  const kickoff = g => Number.isFinite(Date.parse(g.kickoff)) ? Date.parse(g.kickoff) : Infinity;
+  const chronological = (a,b) => (kickoff(a)-kickoff(b)) || 0;
+  return [...games].sort((a,b)=>{
+    if(order === 'kickoff') return chronological(a,b);
+    const x = byId.get(a.id), y = byId.get(b.id);
+    // Pending points stay last in both directions; ties stay chronological.
+    if(Number.isInteger(x) !== Number.isInteger(y)) return Number.isInteger(x) ? -1 : 1;
+    if(Number.isInteger(x) && x!==y) return order === 'points-asc' ? x-y : y-x;
+    return chronological(a,b);
+  });
+}
 export function expectedConfidencePoints(predictions, slateSize=predictions.length) {
   if (!predictions.length || predictions.length !== slateSize ||
       predictions.some(g => !Number.isFinite(g.probability) || !Number.isInteger(g.points))) return null;

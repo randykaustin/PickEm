@@ -1,4 +1,4 @@
-import {rank, riskLabel, evaluate, WEIGHTS, expectedConfidencePoints} from './model.mjs';
+import {rank, riskLabel, evaluate, WEIGHTS, expectedConfidencePoints, orderEntryRows} from './model.mjs';
 import {snapshot} from './data.mjs';
 import {analyzePick, reviewFor, FACTORS, totalAnalysis, ANALYSIS_VERSION} from './analysis.mjs';
 import {enrichWeek} from './context.mjs';
@@ -7,6 +7,10 @@ const format=p=>(100*p).toFixed(1)+'%';
 let state=structuredClone(snapshot), revision=0, local=false, frozen=null, weeks=[], saved=[];
 let dirty=false, saving=null, failed=false, busy=false, pulling=false;
 let learningReport=null, learningError='', learningRequest=0;
+const sortModes=['points-desc','points-asc','kickoff'];
+let entrySort='points-desc';
+try{const savedSort=localStorage.getItem('pickguide.entrySort');if(sortModes.includes(savedSort))entrySort=savedSort}catch{}
+$('entrySort').value=entrySort;
 enrichWeek(state);
 const readOnly=()=>Boolean(frozen)||busy;
 const fields=['awayOdds','homeOdds','statLab','ftt'];
@@ -75,6 +79,21 @@ function gradeFrozen(p){
   const brier=key=>a.reduce((sum,g)=>sum+(g[key]-Number(g.winner===g.away))**2,0)/a.length;
   return {games:a.length,correct:a.filter(g=>g.pick===g.winner).length,marketCorrect:a.filter(g=>g.marketPick===g.winner).length,brier:brier('awayProbability'),marketBrier:brier('market')};
 }
+function reorderEntry(p){
+  const body=$('games');
+  const rows=new Map([...body.children].map(row=>[row.dataset.id,row]));
+  const order=orderEntryRows(view().games,p,entrySort);
+  // Reuse existing rows and leave already-correct positions untouched.
+  order.forEach((g,i)=>{const row=rows.get(g.id);if(row&&body.children[i]!==row)body.insertBefore(row,body.children[i]||null)});
+  $('pointsHeading').setAttribute('aria-sort',entrySort==='kickoff'?'none':entrySort==='points-asc'?'ascending':'descending');
+  $('dateHeading').setAttribute('aria-sort',entrySort==='kickoff'?'ascending':'none');
+}
+$('entrySort').addEventListener('change',()=>{
+  entrySort=$('entrySort').value;
+  try{localStorage.setItem('pickguide.entrySort',entrySort)}catch{}
+  // Sorting is a display preference; it does not save or modify forecasts.
+  try{reorderEntry(predictions())}catch{reorderEntry([])}
+});
 function refresh(){
   try{
     const p=predictions();
@@ -95,6 +114,7 @@ function refresh(){
       const injuries=original.injuryIntel?.[g.pick];if(injuries?.priority?.length){const f=document.createElement('span');f.className='badge Watch';f.textContent='Injury';f.title='Picked team has a priority injury concern; click pick for details';tr.querySelector('.risk').append(' ',f);}
       if(review.reviewRisk==='Adverse factor'){const flag=document.createElement('div');flag.className='muted';flag.textContent='Review flag';flag.title='Contextual adverse factor; click pick for details';tr.querySelector('.risk').append(flag);}
     }
+    reorderEntry(p);
     const grade=frozen?gradeFrozen(p):evaluate(state.games.filter(complete));
     $('performance').textContent=grade?`${frozen?(frozen.pregame?'Frozen pregame forecast':'Retrospective forecast'):'Working draft (not an immutable forecast)'} · Graded: ${grade.games} · Blend: ${grade.correct}/${grade.games} · Market: ${grade.marketCorrect}/${grade.games} · Brier: ${grade.brier.toFixed(4)} vs market ${grade.marketBrier.toFixed(4)} (lower is better).`:'Awaiting completed game results. Save a forecast before kickoff to include it in season learning.';
     $('download').disabled=busy;$('print').disabled=busy||!allComplete();$('freeze').disabled=!local||readOnly()||!allComplete();
@@ -103,6 +123,7 @@ function refresh(){
     error(e.message);$('download').disabled=true;$('print').disabled=true;$('freeze').disabled=true;
     for(const id of ['expected','expectedPoints','differences','risks'])$(id).textContent='—';
     for(const td of document.querySelectorAll('#games .pick,#games .probability,#games .points,#games .risk'))td.textContent='—';
+    reorderEntry([]);
     $('performance').textContent='Resolve invalid inputs to grade.';return false;
   }
 }
@@ -488,7 +509,8 @@ $('print').addEventListener('click',()=>{
     const table=append(root,'table');const tr=append(append(table,'thead'),'tr');
     for(const x of ['Date','Matchup','Pick','Win %','Points','Risk'])append(tr,'th',x);
     const tbody=append(table,'tbody');
-    for(const g of p){const row=append(tbody,'tr');const original=shown.games.find(x=>x.id===g.id);const injury=original.injuryIntel?.[g.pick]?.priority?.length?' / injury review':'';for(const x of [original.date,g.away+' @ '+g.home,g.pick,format(g.probability),String(g.points),riskLabel(g)+injury])append(row,'td',x)}
+    const sorted=orderEntryRows(shown.games,p,entrySort).map(g=>p.find(x=>x.id===g.id));
+    for(const g of sorted){const row=append(tbody,'tr');const original=shown.games.find(x=>x.id===g.id);const injury=original.injuryIntel?.[g.pick]?.priority?.length?' / injury review':'';for(const x of [original.date,g.away+' @ '+g.home,g.pick,format(g.probability),String(g.points),riskLabel(g)+injury])append(row,'td',x)}
     append(root,'p','Monday tiebreaker: '+shown.mondayTotal+' points','print-total');
     append(root,'p','Expected confidence points: '+p.reduce((s,g)=>s+g.probability*g.points,0).toFixed(1)+' / '+p.reduce((s,g)=>s+g.points,0)+(frozen?.entryDeadline?' · Declared cutoff: '+new Date(frozen.entryDeadline).toLocaleString():''),'print-meta');
     append(root,'p','60% no-vig market · 25% Football Stat Lab · 15% Fantasy Trade Target. Context flags are advisory.','print-meta');

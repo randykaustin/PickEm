@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {noVig, predict, rank, riskLabel, evaluate, expectedConfidencePoints} from './model.mjs';
+import {noVig, predict, rank, riskLabel, evaluate, expectedConfidencePoints, orderEntryRows} from './model.mjs';
 import {snapshot} from './data.mjs';
 test('normalizes symmetric odds',()=>assert.equal(noVig(-110,-110),.5));
 test('validates odds',()=>assert.throws(()=>noVig(0,-110)));
@@ -21,3 +21,21 @@ test('grades predictions against market with Brier score',()=>{
 });
 
 test("expected points use assigned points and require a complete slate",()=>{const x=expectedConfidencePoints([{probability:.8,points:2},{probability:.6,points:1}],2);assert.deepEqual(x,{expected:2.2,possible:3});assert.equal(expectedConfidencePoints([{probability:.8,points:1}],2),null)});
+
+test('entry order sorts assigned points both ways without changing forecasts or slate',()=>{
+  const games=structuredClone(snapshot.games), before=structuredClone(games), p=rank(games), saved=structuredClone(p);
+  for(const [mode,expected] of [['points-desc',Array.from({length:16},(_,i)=>16-i)],['points-asc',Array.from({length:16},(_,i)=>i+1)]]){
+    const result=orderEntryRows(games,p,mode);
+    assert.deepEqual(result.map(g=>p.find(x=>x.id===g.id).points),expected);
+  }
+  assert.deepEqual(games,before);assert.deepEqual(p,saved);
+});
+test('kickoff order and pending points are chronological, with pending last in both point sorts',()=>{
+  const games=[{id:'c',kickoff:'2027-01-03T22:00:00Z'},{id:'b',kickoff:'2027-01-03T20:00:00Z'},{id:'a',kickoff:'2027-01-02T20:00:00Z'}];
+  const p=[{id:'a',points:null},{id:'b',points:2},{id:'c',points:1}];
+  assert.deepEqual(orderEntryRows(games,p,'kickoff').map(g=>g.id),['a','b','c']);
+  assert.deepEqual(orderEntryRows(games,p,'points-desc').map(g=>g.id),['b','c','a']);
+  assert.deepEqual(orderEntryRows(games,p,'points-asc').map(g=>g.id),['c','b','a']);
+  assert.deepEqual(orderEntryRows(games,[]).map(g=>g.id),['a','b','c']);
+  assert.deepEqual(orderEntryRows(games,p.map(g=>({...g,points:null})),'points-asc').map(g=>g.id),['a','b','c']);
+});
