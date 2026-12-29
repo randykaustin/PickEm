@@ -12,7 +12,7 @@ install -d "$bin" "$apps"
 # Stop the previous installed server so it will serve the new modules on relaunch.
 # The caller should close the app window and finish saving before upgrading.
 python3 "$src/local_app.py" --stop-installed
-for file in local_app.py data_pull.py index.html data.mjs model.mjs app.mjs analysis.mjs profiles.mjs context.mjs; do
+for file in local_app.py data_pull.py injury_intelligence.py learning.py playoff_context.py index.html data.mjs model.mjs app.mjs analysis.mjs profiles.mjs context.mjs; do
   install -m 644 "$src/$file" "$dest/$file"
 done
 # A wrapper resolves the XDG data directory each time.

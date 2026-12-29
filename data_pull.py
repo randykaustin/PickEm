@@ -1,5 +1,7 @@
 """Read-only, attributed data feeds for PickGuide. No accounts or paid API keys."""
 import csv, io, json, math, re, time, copy, statistics
+import injury_intelligence as intel
+import playoff_context
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
@@ -11,7 +13,7 @@ from urllib.robotparser import RobotFileParser
 from zoneinfo import ZoneInfo
 
 ET=ZoneInfo("America/New_York")
-UA="PickGuide/0.4 (personal NFL analysis)"
+UA="PickGuide/0.5 (personal NFL analysis)"
 SCHEDULE="https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv"
 SCHEDULE_CDN="https://cdn.jsdelivr.net/gh/nflverse/nfldata@master/data/games.csv"
 RELEASE="https://github.com/nflverse/nflverse-data/releases/download/"
@@ -306,6 +308,7 @@ def gather(request_week, auto_week, fallback_week, fetch=checked_text, now=None,
         if schedule:
             jobs["stats"]=pool.submit(task,"stats",lambda:fetch(stats_url))
         jobs["injuries"]=pool.submit(task,"injuries",lambda:parse_injuries(fetch(inj_url),y,w))
+        if schedule:jobs["snaps"]=pool.submit(task,"snaps",lambda:intel.snap_usage(fetch(RELEASE+f"snap_counts/snap_counts_{y}.csv"),y,w,fixtures,schedule,team))
         # Only public HTML, one page per refresh; robot directives are checked on every request.
         if fixtures or ((y,w)==(int(fallback_week[:4]),int(fallback_week[-2:])) and known_games):
             jobs["ftt"]=pool.submit(task,"ftt",lambda:pull_ftt(y,w,fixtures or known_games,fetch))
@@ -327,6 +330,8 @@ def gather(request_week, auto_week, fallback_week, fetch=checked_text, now=None,
         try:profiles,game_count,coverage=team_profiles(schedule,results.get("stats"),y,w,now)
         except Exception as e:errors["stats"]=str(e)
     injury=results.get("injuries") or {}
+    injury_intel=intel.collect(fixtures,y,w,now,injury,results.get("snaps") or {},NAMES,fetch,inj_url)
+    playoff=playoff_context.assess(schedule,y,w,now,result_for)
     ftt,ftt_pub=results.get("ftt") or ({}, "")
     powers,power_pub=results.get("power") or ({}, "")
     # Weather failure affects only its game, not odds and models.
@@ -340,7 +345,7 @@ def gather(request_week, auto_week, fallback_week, fetch=checked_text, now=None,
             except Exception:pass
     return {"target":target,"fixtures":fixtures,"schedule":schedule,"scheduleUrl":schedule_url,"models":models,"fslUrl":fsl_url,"fslPublished":fsl_pub,
         "ftt":ftt,"fttPublished":ftt_pub,"fttUrl":FTT+str(w),"profiles":profiles,"coverage":coverage,"gameCount":game_count,"statsUrl":stats_url,
-        "injuries":injury,"injUrl":inj_url,"power":powers,"powerPublished":power_pub,"weather":weather_data,"errors":errors}
+        "injuries":injury,"injuryIntel":injury_intel,"playoff":playoff,"injUrl":inj_url,"power":powers,"powerPublished":power_pub,"weather":weather_data,"errors":errors}
 
 def published_at(value):
     if not value:return None
@@ -375,7 +380,7 @@ def apply_results(state,schedule,now):
         if not r:continue
         winner=result_for(r,now)
         if winner:
-            if not g.get("winner"):
+            if not g.get("winner") or (g["winner"]==winner and not g.get("resultMeta")):
                 g.update(winner=winner,resultMeta={"awayScore":r["awayScore"],"homeScore":r["homeScore"],"source":r["source"],"retrievedAt":stamp(now)});count+=1
             elif g["winner"]!=winner:conflicts.append(f"{g['away']} @ {g['home']}: stored {g['winner']}, source {winner}")
     return count,conflicts
@@ -433,10 +438,20 @@ def apply_refresh(state,data,now=None):
             ar,hr=r.get("awayRest"),r.get("homeRest")
             if ar is not None and hr is not None:e["rest"]={"text":f"Rest days: {g['away']} {ar}, {g['home']} {hr}. Venue: {r.get('stadium') or 'unknown'}.","source":r["source"],"at":stamp(now)}
         for side in key:
-            if side in data["injuries"]:
-                ir=data["injuries"][side];out_list=[x for x in ir if x["status"] in ("Out","Doubtful","Questionable","Conflicting reports")]
-                desc=", ".join(f"{x['name']} ({x['position']}, {x['status']})" for x in sorted(out_list,key=lambda x:(x["position"]!="QB",x["status"]!="Out",x["name"]))[:12])
-                e["injury-"+side]={"text":f"{side}: {len(ir)} report entries; {len(out_list)} listed availability concerns. "+(desc or "No listed concern among returned entries; not proof of a healthy roster.")+" Verify actual inactives.","source":data["injUrl"],"at":stamp(now)}
+            scenario=data.get("playoff",{}).get(side)
+            if scenario:
+                g.setdefault("playoffContext",{})[side]=scenario
+                e["playoff-"+side]={"text":f"{side}: {scenario['status']}. {scenario['note']}","source":data["scheduleUrl"],"at":stamp(now)}
+            report=data.get("injuryIntel",{}).get(side)
+            if not report:continue
+            previous=g.setdefault("injuryIntel",{}).get(side)
+            if not report["records"] and previous and previous.get("records"):
+                report={**previous,"stage":"Retained report","retained":True,"attemptedAt":stamp(now)}
+            g["injuryIntel"][side]=report
+            important=report.get("priority",[])
+            groups=", ".join(f"{label}: {n}" for label,n in report.get("groups",{}).items() if n>=2)
+            desc=(f" Priority review: {', '.join(important)}." if important else "")+(f" Concentrations: {groups}." if groups else "")
+            e["injury-"+side]={"text":f"{side}: {report['stage']}; {len(report['records'])} reported players."+desc+" Practice limits are not game inactives; no report is not proof of health.","source":report.get("source",""),"at":report.get("verifiedAt"),"published":report.get("reportDate","")}
         if key in data["weather"]:e["weather"]=data["weather"][key]
         if data["power"].get(key[0]) and data["power"].get(key[1]):
             a,b=data["power"][key[0]],data["power"][key[1]]
@@ -453,7 +468,14 @@ def apply_refresh(state,data,now=None):
     if profiles and data["coverage"]==32:setstatus("stats",data["statsUrl"],32,32,f"32 profiles from {data['gameCount']} completed games before Week {w}.")
     else:setstatus("stats",data["statsUrl"],data["coverage"] if not state.get("profiles") else 0,32,errs.get("stats",f"Only {data['coverage']}/32 complete advanced profiles; retained prior profiles when available."))
     it={t for g in active for t in (g["away"],g["home"])}
-    setstatus("injuries",data["injUrl"],len(it&set(data["injuries"])),len(it),f"Current Week {w} reports for {len(it&set(data['injuries']))}/{len(it)} teams; missing reports never mean healthy. "+errs.get("injuries",""))
+    reports=data.get("injuryIntel",{})
+    received=sum(bool(reports.get(t,{}).get("records")) for t in it)
+    pending=sum(reports.get(t,{}).get("stage")=="Not yet due" for t in it)
+    official=sum(reports.get(t,{}).get("sourceKind","").startswith("Official") for t in it)
+    due=len(it)-pending
+    setstatus("injuries",data["injUrl"],received,due,f"{received}/{len(it)} current team reports ({official} official); {pending} not yet due; {max(0,due-received)} missing after expected reporting time. Practice and game designations are separate; missing is never healthy.")
+    if it and due==0:statuses["injuries"]["status"]="not yet due"
+    statuses["injuries"]["summary"]=f"{received}/{len(it)} · {pending} due later" if pending else f"{received}/{len(it)}"
     setstatus("weather",NWS,len(data["weather"]),len(active),f"{len(data['weather'])}/{len(active)} kickoff conditions available (indoor noted separately). Verify roofs and late forecast.")
     setstatus("power",FSL_TEAMS,len(data["power"]),32 if active else 0,errs.get("power","Opponent-adjusted statistical context."),data["powerPublished"])
     # Latest Monday game, not an arbitrary final row. Preserve user's manual selection.

@@ -6,6 +6,7 @@ const $=id=>document.getElementById(id);
 const format=p=>(100*p).toFixed(1)+'%';
 let state=structuredClone(snapshot), revision=0, local=false, frozen=null, weeks=[], saved=[];
 let dirty=false, saving=null, failed=false, busy=false, pulling=false;
+let learningReport=null, learningError='', learningRequest=0;
 enrichWeek(state);
 const readOnly=()=>Boolean(frozen)||busy;
 const fields=['awayOdds','homeOdds','statLab','ftt'];
@@ -29,7 +30,7 @@ function renderSelectors(){
   for(const s of saved)option($('saved'),s.id,`${new Date(s.createdAt).toLocaleString()} · ${s.pregame?'Pregame':'Retrospective'}`);
   $('saved').value=frozen?String(frozen.id):'';
   $('week').disabled=!local||busy;$('saved').disabled=!local||busy;$('freeze').disabled=!local||readOnly()||!allComplete();$('import').disabled=!local||busy;
-  $('refreshData').disabled=!local||readOnly()||pulling;$('clearOverrides').disabled=!local||readOnly();$('clearOverrides').hidden=!state.games.some(g=>g.manualFields?.length)&&!state.totalManual;
+  $('refreshData').disabled=!local||busy||pulling;$('clearOverrides').disabled=!local||readOnly();$('clearOverrides').hidden=!state.games.some(g=>g.manualFields?.length)&&!state.totalManual;
 }
 function view(){
   if(!frozen)return state;
@@ -38,28 +39,28 @@ function view(){
 function render(){
   const shown=view(); $('snapshot').textContent=shown.label;
   $('total').value=shown.mondayTotal??'';$('total').disabled=readOnly();
-  $('forecastStatus').textContent=frozen?(frozen.pregame?'Pregame snapshot':'Retrospective snapshot (not valid for pregame backtesting)')+' · Predictions locked. Results are read from the working draft.':'Working draft · Edit inputs and enter results here.';
+  $('forecastStatus').textContent=frozen?(frozen.pregame?'Pregame snapshot':'Retrospective snapshot (not valid for pregame backtesting)')+' · Predictions locked. Results are read from the working draft.':'Working draft · Click a pick for analysis; results refresh automatically.';
   renderSelectors();$('games').replaceChildren();
   for(const g of shown.games){
     const tr=document.createElement('tr');tr.dataset.id=g.id;
     const cell=value=>{const td=document.createElement('td');if(value instanceof Node)td.append(value);else td.textContent=value;tr.append(td);return td};
-    cell(g.date);cell(g.away+' @ '+g.home);
+    cell(g.date);cell(g.away+' @ '+g.home).className='matchup';
     for(const field of ['awayOdds','homeOdds','statLab','ftt']){
       const input=document.createElement('input');input.type='number';input.step=field==='statLab'||field==='ftt'?'any':'1';input.value=g[field]??'';input.placeholder='Pending';input.disabled=readOnly();input.setAttribute('aria-label',g.away+' at '+g.home+' '+field);
       if(field==='statLab'||field==='ftt'){input.min=0;input.max=100}
       if(g.manualFields?.includes(field)){input.classList.add('manual-value');input.title='Manual override — preserved during data refresh';}
-      input.addEventListener('change',()=>{g[field]=input.value===''?null:Number(input.value);g.manualFields=[...new Set([...(g.manualFields||[]),field])];input.classList.add('manual-value');changed();renderSelectors()});cell(input);
+      input.addEventListener('change',()=>{g[field]=input.value===''?null:Number(input.value);g.manualFields=[...new Set([...(g.manualFields||[]),field])];input.classList.add('manual-value');changed();renderSelectors()});cell(input).className='model-col';
     }
     for(const key of ['pick','probability','points','risk']){const td=cell('—');td.className=key}
-    const note=document.createElement('input');note.className='note';note.value=g.note||'';note.disabled=readOnly();note.maxLength=2000;note.setAttribute('aria-label',g.away+' at '+g.home+' review note');note.addEventListener('change',()=>{g.note=note.value;changed()});cell(note);
+    const note=document.createElement('input');note.className='note';note.value=g.note||'';note.disabled=readOnly();note.maxLength=2000;note.setAttribute('aria-label',g.away+' at '+g.home+' review note');note.addEventListener('change',()=>{g.note=note.value;changed()});cell(note).className='note-cell';
     const result=document.createElement('select');result.disabled=readOnly();result.setAttribute('aria-label',g.away+' at '+g.home+' result');
     for(const team of ['',g.away,g.home,'Tie'])option(result,team,team||'Pending');
-    result.value=g.winner||'';result.addEventListener('change',()=>{g.winner=result.value;changed()});cell(result);
+    result.value=g.winner||'';result.addEventListener('change',()=>{if(g.winner!==result.value)delete g.resultMeta;g.winner=result.value;changed()});cell(result).className='result-cell';
     $('games').append(tr);
   }
   $('sources').replaceChildren();
   for(const [label,url] of shown.sources||[]){try{const parsed=new URL(url);if(!['http:','https:'].includes(parsed.protocol))continue;const a=document.createElement('a');a.textContent=label;a.href=parsed.href;a.target='_blank';a.rel='noopener';$('sources').append(a)}catch{}}
-  renderFeed();refresh();
+  renderFeed();refresh();renderLearning();
 }
 function predictions(){
   const shown=view();
@@ -85,14 +86,17 @@ function refresh(){
       const pickButton=document.createElement('button');pickButton.type='button';pickButton.className='pick-link';pickButton.textContent=g.pick+' ';const why=document.createElement('span');why.textContent='Why? ↗';pickButton.append(why);pickButton.setAttribute('aria-label','Why pick '+g.pick+' in '+g.away+' at '+g.home+'?');pickButton.addEventListener('click',()=>showPick(g.id));tr.querySelector('.pick').replaceChildren(pickButton);tr.querySelector('.probability').textContent=format(g.probability);tr.querySelector('.points').textContent=p.length===view().games.length?g.points:'—';
       const badge=document.createElement('span');const risk=riskLabel(g);badge.className='badge '+risk;badge.textContent=risk;tr.querySelector('.risk').replaceChildren(badge);
       const original=view().games.find(x=>x.id===g.id);const review=analyzePick(original,g,view());
+      tr.classList.toggle('row-hit',g.winner===g.pick);tr.classList.toggle('row-miss',!!g.winner&&g.winner!=='Tie'&&g.winner!==g.pick);
+      const playoff=Object.values(original.playoffContext||{}).find(x=>['Top seed guaranteed','Mathematically eliminated'].includes(x.status));if(playoff){const f=document.createElement('span');f.className='badge Watch';f.textContent='Motivation';f.title=playoff.status+' — review actual workload';tr.querySelector('.risk').append(' ',f);}
+      const injuries=original.injuryIntel?.[g.pick];if(injuries?.priority?.length){const f=document.createElement('span');f.className='badge Watch';f.textContent='Injury';f.title='Picked team has a priority injury concern; click pick for details';tr.querySelector('.risk').append(' ',f);}
       if(review.reviewRisk==='Adverse factor'){const flag=document.createElement('div');flag.className='muted';flag.textContent='Review flag';flag.title='Contextual adverse factor; click pick for details';tr.querySelector('.risk').append(flag);}
     }
     const grade=frozen?gradeFrozen(p):evaluate(state.games.filter(complete));
-    $('performance').textContent=grade?`${frozen?(frozen.pregame?'Frozen pregame forecast':'Retrospective forecast'):'Working draft (not an immutable forecast)'} · Graded: ${grade.games} · Blend: ${grade.correct}/${grade.games} · Market: ${grade.marketCorrect}/${grade.games} · Brier: ${grade.brier.toFixed(4)} vs market ${grade.marketBrier.toFixed(4)} (lower is better).`:'Enter completed game winners in the working draft to grade the predictions.';
-    $('download').disabled=busy;$('freeze').disabled=!local||readOnly()||!allComplete();
+    $('performance').textContent=grade?`${frozen?(frozen.pregame?'Frozen pregame forecast':'Retrospective forecast'):'Working draft (not an immutable forecast)'} · Graded: ${grade.games} · Blend: ${grade.correct}/${grade.games} · Market: ${grade.marketCorrect}/${grade.games} · Brier: ${grade.brier.toFixed(4)} vs market ${grade.marketBrier.toFixed(4)} (lower is better).`:'Awaiting completed game results. Save a forecast before kickoff to include it in season learning.';
+    $('download').disabled=busy;$('print').disabled=busy||!allComplete();$('freeze').disabled=!local||readOnly()||!allComplete();
     return true;
   }catch(e){
-    error(e.message);$('download').disabled=true;$('freeze').disabled=true;
+    error(e.message);$('download').disabled=true;$('print').disabled=true;$('freeze').disabled=true;
     for(const id of ['expected','differences','risks'])$(id).textContent='—';
     for(const td of document.querySelectorAll('#games .pick,#games .probability,#games .points,#games .risk'))td.textContent='—';
     $('performance').textContent='Resolve invalid inputs to grade.';return false;
@@ -121,6 +125,7 @@ async function loadWeek(id){
   state=item.state;revision=item.revision;dirty=enrichWeek(state);failed=false;frozen=null;
   saved=await api('snapshots?id='+encodeURIComponent(id));status('Saved locally · SQLite');render();
   if(dirty)await flush();
+  void loadLearning();
 }
 $('week').addEventListener('change',async()=>{const id=$('week').value;busy=true;renderSelectors();try{if(!await flush())return;await loadWeek(id)}catch(e){error(e.message)}finally{busy=false;render()}});
 $('saved').addEventListener('change',async()=>{const id=$('saved').value;busy=true;renderSelectors();try{if(!await flush())return;frozen=id?await api('snapshot?id='+encodeURIComponent(id)):null;error()}catch(e){error(e.message)}finally{busy=false;render()}});
@@ -129,7 +134,7 @@ $('freeze').addEventListener('click',async()=>{
   try{
     if(!await flush())return;
     const snap=await api('snapshot',{weekId:state.weekId,revision});
-    saved=await api('snapshots?id='+encodeURIComponent(state.weekId));frozen=await api('snapshot?id='+snap.id);error();status('Snapshot saved locally');
+    saved=await api('snapshots?id='+encodeURIComponent(state.weekId));frozen=await api('snapshot?id='+snap.id);error();status('Snapshot saved locally');void loadLearning();
   }catch(e){error(e.message)}finally{busy=false;render()}
 });
 $('total').addEventListener('change',()=>{state.mondayTotal=$('total').value===''?null:Number($('total').value);state.totalManual=true;changed();renderSelectors()});
@@ -212,9 +217,11 @@ function showPick(id){
     const latest=Object.entries(g.autoEvidence||{});
     if(latest.length){
       append(body,'h3','Latest retrieved context');
-      bullet(body,latest.filter(([k])=>['qb','weather','rest'].includes(k)||k.startsWith('injury-')).map(([,v])=>v.text+(v.at?' (retrieved '+new Date(v.at).toLocaleString()+')':'')));
+      bullet(body,latest.filter(([k])=>['qb','weather','rest'].includes(k)||k.startsWith('injury-')||k.startsWith('playoff-')).map(([,v])=>v.text+(v.at?' (retrieved '+new Date(v.at).toLocaleString()+')':'')));
       append(body,'p','Retrieved context is preliminary; source dates are in the details below.','muted');
     }
+    showInjuryIntel(g,p);
+    if(g.playoffContext){const late=detail('Late-season motivation & starter usage');for(const team of [g.away,g.home]){const x=g.playoffContext[team];if(x)append(late,'p',team+' · '+x.status+' · '+x.gamesRemaining+' games remaining. '+x.note)}append(late,'p','Conservative record bounds only; tiebreakers and actual starter-rest announcements require official verification. No probability change.','muted');}
     append(body,'h3','Forecast agreement');
     const header=append(body,'div','','source-row muted');for(const k of ['Source','Pick chance','Weight',''])append(header,'span',k);
     for(const s of a.signals){
@@ -304,7 +311,7 @@ $('whyTotal').addEventListener('click',showTotal);
 const feedNames={schedule:'Schedule & results',market:'Market prices',stats:'Team statistics',statLab:'Football Stat Lab',ftt:'Fantasy Trade Target',injuries:'Injury reports',weather:'Weather',power:'Adjusted ratings'};
 function renderFeed(){
   const shown=view();const panel=$('feedStatus');panel.replaceChildren();
-  const data=shown.feedStatus||{};
+  const data=shown.feedStatus||{};const compact=$('feedCompact');compact.replaceChildren();
   for(const [key,label] of Object.entries(feedNames)){
     const s=data[key];const box=el('div','','feed-item');const row=append(box,'div','','feed-row');append(row,'strong',label);
     let status=s?.status||'not pulled';
@@ -312,7 +319,9 @@ function renderFeed(){
     const maxAge=['market','schedule','weather'].includes(key)?4:72;
     if(status==='updated'&&((Number.isFinite(retrieved)&&Date.now()-retrieved>maxAge*3600000)||(['statLab','ftt','power'].includes(key)&&Number.isFinite(published)&&Date.now()-published>36*3600000)))status='stale';
     const cls=status==='updated'?'Lower':status==='unavailable'?'High':'Watch';
-    append(row,'span',status==='updated'?'Retrieved':status==='partial'?'Partial':status==='not needed'?'Not needed':status==='unavailable'?'Unavailable':status==='stale'?'Stale':'Not pulled','badge '+cls);
+    const short={schedule:'Schedule',market:'Market',stats:'Stats',statLab:'Stat Lab',ftt:'FTT',injuries:'Injuries',weather:'Weather',power:'Ratings'}[key];
+    const mini=append(compact,'span',short+' '+(key==='injuries'&&s?.summary?s.summary:status==='updated'?'✓':status==='not yet due'?'due later':status==='not needed'?'—':status==='unavailable'?'!':status==='partial'?'partial':status==='stale'?'stale':'—'),'badge '+cls);mini.title=label+': '+status+(s?.detail?' · '+s.detail:'');
+    append(row,'span',status==='updated'?'Retrieved':status==='partial'?'Partial':status==='not needed'?'Not needed':status==='not yet due'?'Not yet due':status==='unavailable'?'Unavailable':status==='stale'?'Stale':'Not pulled','badge '+cls);
     if(s?.lastSuccessAt)append(box,'p','Last retrieval: '+new Date(s.lastSuccessAt).toLocaleString());
     if(s?.published)append(box,'p','Source time: '+s.published);
     if(s?.detail){const d=append(box,'details');append(d,'summary','Details');append(d,'p',s.detail);if(s.source)link(d,'Source',s.source);}
@@ -331,14 +340,15 @@ function renderFeed(){
   }
 }
 async function pullData(autoWeek=false){
-  if(!local||busy||pulling||frozen||$('analysisDialog').open)return;
+  if(!local||busy||pulling||$('analysisDialog').open)return;
+  const preserved=frozen?.id; if(preserved)autoWeek=false;
   pulling=true;busy=true;render();
-  $('refreshMessage').textContent='Retrieving schedule, models, market prices, statistics and conditions… This may take a moment.';
+  $('refreshMessage').textContent='Retrieving schedule, results, forecasts and injury reports… This may take a moment.';
   try{
     if(!await flush())throw Error('Save your edits before refreshing.');
     const r=await api('refresh',{weekId:state.weekId,revision,autoWeek});
-    weeks=await api('weeks');await loadWeek(r.weekId);
-    $('refreshMessage').textContent='Refresh completed. '+r.resultsAdded+' results recorded; '+r.changes.length+' significant pick changes. Check the individual source statuses.';
+    weeks=await api('weeks');await loadWeek(r.weekId);if(preserved)frozen=await api('snapshot?id='+preserved);
+    $('refreshMessage').textContent='Refresh completed. '+r.resultsAdded+' results recorded; '+r.changes.length+' significant pick changes.'+(r.historicalReplay?' '+r.historicalReplay.added+' historical weeks replayed.':'')+' Check source statuses.';
     if(r.skippedWeeks?.length)error('Another window edited a prior week; its results were not updated.');
   }catch(e){$('refreshMessage').textContent='Refresh did not complete: '+e.message+' Reload if another window changed the draft.';}
   finally{pulling=false;busy=false;render()}
@@ -352,4 +362,109 @@ $('clearOverrides').addEventListener('click',async()=>{
 try{$('autoRefresh').checked=localStorage.getItem('pickguide-auto-refresh')!=='off'}catch{}
 $('autoRefresh').addEventListener('change',()=>{try{localStorage.setItem('pickguide-auto-refresh',$('autoRefresh').checked?'on':'off')}catch{}});
 setInterval(()=>{if($('autoRefresh').checked&&!document.hidden&&!dirty&&!saving&&!(['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName)&&document.activeElement?.type!=='checkbox'))void pullData(state.weekId===weeks[0]?.id)},30*60*1000);
+function showInjuryIntel(g,p){
+  const d=detail('Injury intelligence · '+(g.injuryIntel?'current-week reports':'awaiting reports'));d.open=true;
+  append(d,'p','Practice participation (including estimated walkthroughs), game designations and confirmed inactives are distinct. Recent snap share is a role proxy; replacement quality and final active status are not inferred. No automatic probability adjustment.','muted');
+  for(const team of [g.away,g.home]){
+    const t=g.injuryIntel?.[team];const box=append(d,'div','','injury-team');
+    append(box,'strong',team+(team===p.pick?' · selected team':'')+' — '+(t?.stage||'No report recorded'));
+    if(!t){append(box,'p','No current-week evidence; do not assume healthy.','muted');continue}
+    append(box,'p',[t.sourceKind,t.reportDate?'Report date / latest practice: '+t.reportDate:'Report date unverified',t.verifiedAt?'Retrieved '+new Date(t.verifiedAt).toLocaleString():''].filter(Boolean).join(' · '),'muted');
+    if(t.source)link(box,'Official / structured report',t.source);if(t.inactiveSource)link(box,'Confirmed inactives',t.inactiveSource);if(t.gameCenter)link(box,'NFL game center',t.gameCenter);
+    if(t.firstDue&&t.stage==='Not yet due')append(box,'p','First expected practice report: '+new Date(t.firstDue).toLocaleString(),'muted');
+    if(t.statusDue)append(box,'p','Expected game-status report: '+new Date(t.statusDue).toLocaleString()+(t.gameStatusDue?' · verify latest report':' · not yet due'),'muted');
+    if(t.priority?.length)append(box,'p','Priority review: '+t.priority.join(', '),'injury-alert');
+    for(const [group,count] of Object.entries(t.groups||{})){
+      if(count>=2)append(box,'p',group+': '+count+' high-usage players with concerns — review unit depth.','injury-alert');
+      const alternatives=t.recentContributors?.[group]||[];if(alternatives.length)append(box,'p','Recent '+group.toLowerCase()+' contributors: '+alternatives.map(x=>x.snapPlayer+' ('+format(x.snapShare)+' snaps)').join(', ')+'. Not confirmed replacements or active.','muted');
+    }
+    if(!t.records?.length)append(box,'p','No current report retrieved; availability unknown.','muted');
+    else{
+      const all=append(box,'details');append(all,'summary',t.records.length+' reported players · '+t.records.filter(r=>r.concern).length+' availability concerns');
+      if(t.priority?.length)all.open=true;
+      const ul=append(all,'ul');
+      for(const r of [...t.records].sort((a,b)=>Number(b.concern&&b.role!=='Role not verified')-Number(a.concern&&a.role!=='Role not verified')||Number(b.concern)-Number(a.concern))){
+        const li=append(ul,'li');append(li,'span',r.name+' ('+r.position+')','injury-name');
+        li.append(document.createTextNode(' — '+[r.injury,r.practice?'Practice: '+r.practice:'Practice unknown',r.status?'Game: '+r.status:'Game designation not reported',r.role,r.snapShare!=null?format(r.snapShare)+' recent active-game snaps / '+r.gamesObserved+' games':''].filter(Boolean).join(' · ')));
+      }
+    }
+    append(box,'p',t.inactiveCheck||'Final inactives not verified.','muted');
+  }
+}
+async function loadLearning(){
+  if(!local)return;const token=++learningRequest;const season=state.weekId.slice(0,4);
+  try{const x=await api('learning?season='+season);if(token!==learningRequest)return;learningReport=x;learningError='';}
+  catch(e){if(token!==learningRequest)return;learningReport=null;learningError=e.message}
+  renderLearning();
+}
+function renderLearning(){
+  const root=$('learning');root.replaceChildren();
+  if(!local){append(root,'p','Local edition required for historical learning.','muted');return}
+  const r=learningReport;if(!r||String(r.season)!==state.weekId.slice(0,4)){append(root,'p',learningError||'Loading local performance history…','muted');return}
+  const m=r.metrics;const summary=append(root,'div','','learning-grid');
+  for(const [label,value] of [['Verified pregame weeks',String(r.weeks.length)],['Blend accuracy',m?m.sources.blend.correct+'/'+m.games+' ('+format(m.sources.blend.correct/m.games)+')':'—'],['Confidence points',m?m.earned+' / '+m.possible:'—'],['Tiebreaker mean error',r.tiebreakerMAE!=null?r.tiebreakerMAE.toFixed(1)+' pts':'—']]){
+    const c=append(summary,'div','','learning-stat');append(c,'span',label,'muted');append(c,'strong',value);
+  }
+  append(root,'p',r.recommendation.status+' · '+r.recommendation.detail,'muted');
+  if(r.recommendation.weights){
+    const rec=r.recommendation;append(root,'p','Candidate '+rec.weights.map(x=>Math.round(x*100)).join('/')+' · '+rec.trainGames+' training / '+rec.holdoutGames+' later holdout games · Brier '+rec.baseline.brier.toFixed(4)+' → '+rec.candidate.brier.toFixed(4)+'. Weights unchanged.','muted');
+  }
+  if(r.awaiting.length)append(root,'p','Awaiting source-confirmed complete results: '+r.awaiting.join(', '),'muted');
+  if(r.missingSnapshots.length)append(root,'p','Completed weeks without verified pregame snapshots: '+r.missingSnapshots.join(', ')+' (excluded from model learning).','muted');
+  const full=append(root,'details','','learning-section');append(full,'summary','Source accuracy, calibration & missed predictions');
+  if(!m)append(full,'p','No complete week with a verified pregame forecast and source-confirmed results yet. Save a snapshot before the first game each week.','muted');
+  else{
+    const tbl=append(full,'table','','learning-table');const head=append(tbl,'thead');const tr=append(head,'tr');for(const x of ['Forecast','Correct','Brier (lower better)'])append(tr,'th',x);
+    const names={blend:'PickGuide blend',market:'No-vig market',statLab:'Football Stat Lab',ftt:'Fantasy Trade Target'};
+    for(const [k,v] of Object.entries(m.sources)){const tr=append(tbl,'tr');append(tr,'td',names[k]);append(tr,'td',v.correct+'/'+m.games+' · '+format(v.correct/m.games));append(tr,'td',v.brier.toFixed(4))}
+    append(full,'h3','Calibration');bullet(full,r.calibration.map(x=>x.label+' · '+x.games+' games · expected '+format(x.expected)+' / actual '+format(x.actual)));
+    append(full,'h3','Model disagreement and injury review');bullet(full,[...Object.entries(r.disagreement).map(([k,v])=>k+': '+v.correct+'/'+v.games),...Object.entries(r.injuries).map(([k,v])=>k+': '+v.correct+'/'+v.games)]);
+    append(full,'p','Cohorts are descriptive, not causal injury effects. Ties are excluded from accuracy and confidence point scoring.','muted');
+    for(const week of [...r.weeks].reverse()){
+      const w=append(full,'details','','learning-section');append(w,'summary',week.week+' · '+(week.metrics?week.metrics.sources.blend.correct+'/'+week.metrics.games+' correct · '+week.metrics.earned+'/'+week.metrics.possible+' pts':'No non-tied games')+' · '+week.misses.length+' misses');
+      append(w,'p','Latest saved pregame snapshot: '+new Date(week.snapshotAt).toLocaleString()+(week.tiebreaker?' · Monday total '+week.tiebreaker.predicted+' vs actual '+week.tiebreaker.actual:''),'muted');
+      if(week.ties)append(w,'p',week.ties+' tie(s), '+week.tiePointsExcluded+' points excluded.','muted');
+      if(!week.misses.length)append(w,'p','No missed non-tied picks.');
+      else bullet(w,week.misses.map(x=>x.game+' · picked '+x.pick+' ('+format(x.probability)+', '+x.points+' pts); winner '+x.winner+' · '+(x.sourceAgreement?'sources agreed':'sources disagreed')+' · '+x.injury+(x.note?' · Pregame note: '+x.note:'')));
+    }
+  }
+  const replay=r.replay;
+  if(replay){
+    const detail=append(root,'details','','learning-section');append(detail,'summary','Historical three-source replay · '+replay.weeks.length+' missed weeks');
+    append(detail,'p','Vendor-described archived pregame probabilities, paired with historical market quotes and actual scores. Independently timestamped captures are not available; this is exploratory, not verified local forecast accuracy.','muted');
+    if(replay.metrics){const m=replay.metrics;append(detail,'p','Replay: '+m.sources.blend.correct+'/'+m.games+' correct · '+m.earned+'/'+m.possible+' points · Brier '+m.sources.blend.brier.toFixed(4)+' (market '+m.sources.market.brier.toFixed(4)+').');
+      const rec=replay.review;append(detail,'p','Replay-only review: '+rec.status+' · '+rec.detail,'muted');
+      if(rec.weights)append(detail,'p','Exploratory weights '+rec.weights.map(x=>Math.round(x*100)).join('/')+' · later holdout Brier '+rec.baseline.brier.toFixed(4)+' → '+rec.candidate.brier.toFixed(4)+'. Not applied.','muted');
+      for(const w of [...replay.weeks].reverse()){const d=append(detail,'details','','learning-section');append(d,'summary',w.week+' · '+(w.metrics?w.metrics.sources.blend.correct+'/'+w.metrics.games+' correct':'No non-tied games'));link(d,'Football Stat Lab archive',w.fslSource);link(d,'FTT archive',w.fttSource);if(w.misses.length)bullet(d,w.misses.map(x=>x.game+' · picked '+x.pick+'; actual '+x.winner));}
+    }
+    if(replay.failed.length){const f=append(detail,'details');append(f,'summary',replay.failed.length+' archived weeks unavailable / incomplete');bullet(f,replay.failed.map(x=>'Week '+x.week+': '+x.error));}
+    const action=append(detail,'button','Backfill up to 6 missed weeks');action.type='button';action.disabled=busy;action.addEventListener('click',async()=>{
+      if(busy)return;busy=true;renderSelectors();action.disabled=true;action.textContent='Retrieving archived forecasts…';
+      try{const x=await api('history',{season:Number(state.weekId.slice(0,4))});$('refreshMessage').textContent='Historical replay: '+x.added+' weeks added, '+x.failed.length+' unavailable, '+x.remaining+' more eligible.';await loadLearning();}
+      catch(e){error(e.message)}finally{busy=false;render()}
+    });
+    append(detail,'p','Two eligible missed weeks are also collected per normal refresh. Failed weeks are retried after six hours.','muted');
+  }
+  const history=append(root,'details','','learning-section');append(history,'summary','Retrospective market benchmark · '+r.historicalMarket.length+' weeks');
+  append(history,'p','Automatically retrieved historical schedule moneylines and outcomes. Quote capture times are not guaranteed; this is a reference only, not a reconstructed three-source forecast. Never used to tune the model.','muted');
+  if(r.historicalMarket.length)bullet(history,r.historicalMarket.map(x=>'Week '+x.week+': '+x.correct+'/'+x.games+' correct · Brier '+x.brier.toFixed(4)));
+  else append(history,'p','Historical market data will populate on the next successful refresh.','muted');
+}
+$('toggleInputs').addEventListener('click',()=>{
+  const open=$('entry').classList.toggle('model-inputs');$('toggleInputs').textContent=open?'Hide inputs':'Show inputs';$('toggleInputs').setAttribute('aria-expanded',String(open));
+});
+$('print').addEventListener('click',()=>{
+  try{
+    const shown=view(),p=predictions();if(!allComplete())throw Error('Complete all predictions and the tiebreaker before printing.');
+    const root=$('printSheet');root.replaceChildren();append(root,'h1','PickGuide · Final entry sheet');
+    append(root,'p',shown.label+' · '+(frozen?(frozen.pregame?'Saved pregame forecast · ':'Retrospective snapshot · ')+new Date(frozen.createdAt).toLocaleString():'Working draft — not locked · Printed '+new Date().toLocaleString()),'print-meta');
+    const table=append(root,'table');const tr=append(append(table,'thead'),'tr');
+    for(const x of ['Date','Matchup','Pick','Win %','Points','Risk'])append(tr,'th',x);
+    const tbody=append(table,'tbody');
+    for(const g of p){const row=append(tbody,'tr');const original=shown.games.find(x=>x.id===g.id);const injury=original.injuryIntel?.[g.pick]?.priority?.length?' / injury review':'';for(const x of [original.date,g.away+' @ '+g.home,g.pick,format(g.probability),String(g.points),riskLabel(g)+injury])append(row,'td',x)}
+    append(root,'p','Monday tiebreaker: '+shown.mondayTotal+' points','print-total');
+    append(root,'p','60% no-vig market · 25% Football Stat Lab · 15% Fantasy Trade Target. Context flags are advisory.','print-meta');
+    window.print();
+  }catch(e){error(e.message)}
+});
 start();

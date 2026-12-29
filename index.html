@@ -19,38 +19,70 @@ dialog{width:min(860px,calc(100% - 24px));max-height:90vh;border:1px solid var(-
 .feed-status{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:6px;margin-top:10px}.feed-item{border:1px solid var(--line);border-radius:7px;padding:7px 9px;min-width:0}.feed-item strong{font-size:12px}.feed-item .badge{font-size:11px;padding:2px 5px}.feed-item p{margin:3px 0;font-size:12px;color:var(--muted);overflow-wrap:anywhere}.feed-item summary{font-size:12px;color:var(--muted);cursor:pointer}.feed-item a{font-size:12px;color:#125c83}.feed-summary{display:flex;gap:9px;flex-wrap:wrap;align-items:center}.feed-summary h2{margin:0 auto 0 0}.feed-row{display:flex;align-items:center;justify-content:space-between;gap:6px}.manual-value{border-color:#bea04d;background:#fff9df}.status-note{font-size:12px;color:var(--muted);margin:5px 0}.change-list{font-size:13px;padding-left:20px;margin:7px 0}
 @media(max-width:650px){.reason-grid,.evidence-grid{grid-template-columns:1fr}.dialog-head,.dialog-content{padding:14px}.source-row{grid-template-columns:1.3fr .7fr .6fr}.source-row .bar{display:none}}
 @media(max-width:650px){main{padding:18px 12px}.cards{grid-template-columns:repeat(2,1fr)}h1{font-size:28px}.panel{padding:12px}}
+
+/* Compact field-inspired dashboard: entry sheet first, supporting evidence on demand. */
+:root{--ink:#162b2a;--muted:#536966;--line:#d8e2dc;--accent:#176146;--bg:#eef2ee}
+body{font-size:13px;line-height:1.38}
+main{max-width:1480px;padding:12px 18px 24px}
+header{position:relative;isolation:isolate;align-items:center;background:#143c32;color:white;padding:14px 18px;border-radius:10px;overflow:hidden;gap:8px;border:1px solid #12372b}
+header::before{content:"";position:absolute;inset:0;z-index:-1;background:repeating-linear-gradient(90deg,transparent 0,transparent calc(10% - 1px),#ffffff15 calc(10% - 1px),#ffffff15 10%);pointer-events:none}
+header h1{font-size:29px;letter-spacing:-1.3px;line-height:1.1}header p{margin:3px 0 0}header .muted{color:#c9e3d6;font-size:12px}header .brand{display:flex;align-items:center;gap:11px}
+.football-mark{width:31px;height:19px;background:#c28c58;border:2px solid #efd7ad;border-radius:70% 40% 70% 40%;transform:rotate(-32deg);position:relative;flex:none}
+.football-mark::after{content:"";position:absolute;inset:5px 6px 5px;background:repeating-linear-gradient(90deg,#f9e8c8 0 2px,transparent 2px 5px);border-top:1px solid #f9e8c8}
+h2{font-size:16px;margin:0 0 6px}p{margin:4px 0 7px}.muted{font-size:12px}
+.cards{margin:9px 0;gap:8px}.card{padding:8px 11px;border-radius:8px;display:flex;flex-direction:column;justify-content:center;min-height:55px}
+.card strong{font-size:21px;letter-spacing:-.6px}.card .total-controls{display:flex;gap:5px;align-items:center}
+.panel{padding:11px 13px;margin-bottom:9px;border-radius:9px}
+.actions{gap:6px;margin:0 0 4px}.actions label{font-size:12px;color:var(--muted)}.actions select{max-width:220px}
+button,input,select{padding:4px 6px;font-size:12px;border-radius:5px}button{min-height:28px}input[type=number]{width:68px}
+.tablewrap{overflow:auto;max-width:100%}table{min-width:640px;table-layout:auto}th,td{padding:5px 6px;line-height:1.2;white-space:nowrap}th{font-size:11px;padding-top:8px;padding-bottom:8px;background:#f0f5f1;position:sticky;top:0;z-index:1}
+tbody tr:nth-child(even){background:#f9fbf9}tbody tr:hover{background:#eff6ef}
+td.matchup{font-weight:700}td.note-cell{max-width:270px}input.note{width:100%;min-width:110px;max-width:260px;font-size:12px}
+.pick-link{padding:3px 7px;min-width:62px;justify-content:space-between;font-size:13px}.pick-link span{font-size:11px}.badge{padding:2px 6px;font-size:11px}.risk .muted{display:inline;margin-left:4px;font-size:10px}
+input[type=checkbox]{vertical-align:middle}.feed-status{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;margin-top:6px}.feed-item{padding:5px 7px;border:0;background:#f4f7f4}.feed-row{gap:5px}.feed-item strong{font-size:11px;font-weight:650}
+.feed-details{margin:5px 0 0}.feed-details>summary{font-size:11px;color:var(--muted);cursor:pointer}.feed-item p,.feed-item details a{font-size:11px}.feed-summary h2{font-size:14px}
+.feed-summary .compact-feed{display:flex;flex-wrap:wrap;gap:4px;align-items:center;flex:2 1 340px}.compact-feed .badge{white-space:nowrap;font-size:10px}
+.compact-feed .badge::before{content:"●";margin-right:4px;font-size:9px}
+#changeLog{font-size:11px}.status-note{font-size:11px;margin:3px 0}
+#entry:not(.model-inputs) .model-col{display:none}#entry.model-inputs table{min-width:970px}
+#entry .review-note{max-width:230px;min-width:90px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;font-weight:400;color:var(--muted);border:0;background:none;padding:2px 4px;cursor:pointer;display:block;font-size:12px}
+#entry .review-note:hover{text-decoration:underline}.result-cell select{width:80px}.row-hit .pick-link{border-color:#8cc8ac}.row-miss .pick-link{border-color:#e1a59a;color:#a2352e;background:#fff2ef}
+.learning-grid{display:grid;grid-template-columns:repeat(4,minmax(100px,1fr));gap:7px;margin:8px 0}.learning-stat{padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:#f6f9f6}.learning-stat strong{font-size:17px;display:block;color:var(--accent)}.learning-table{min-width:0;font-size:12px}.learning-table th,.learning-table td{white-space:normal}.learning-section{margin:8px 0;border-top:1px solid var(--line);padding-top:6px}.learning-section summary{cursor:pointer;font-weight:650}.injury-team{margin:6px 0;padding:8px 9px;background:#f3f7f3;border-radius:8px}.injury-team ul{margin:4px 0}.injury-team .injury-name{font-weight:650}.injury-alert{color:#9b4c16;font-weight:650}
+#sources a{font-size:12px;display:inline-block;margin:3px 8px 0 0}.sources summary{cursor:pointer;font-weight:650}
+#printSheet{display:none}
+@media(max-width:1000px){main{padding:8px 10px}.feed-status{grid-template-columns:repeat(3,minmax(0,1fr))}#entry .review-note{max-width:150px}th,td{padding:5px 4px}.card strong{font-size:19px}.actions select{max-width:175px}}
+@media(max-width:650px){main{padding:7px}.panel{padding:8px}.cards{gap:5px}.card{min-height:48px}.feed-status{grid-template-columns:repeat(2,minmax(0,1fr))}.learning-grid{grid-template-columns:repeat(2,minmax(100px,1fr))}header{padding:11px}header h1{font-size:24px}.actions{gap:4px}}
+@media print{@page{margin:12mm;size:portrait}body{background:white;color:black;font:11pt/1.3 Arial,sans-serif}main,dialog{display:none!important}#printSheet{display:block}#printSheet h1{font-size:20pt;color:#143c32}#printSheet table{width:100%;min-width:0;font-size:10pt;border-collapse:collapse}#printSheet th,#printSheet td{white-space:normal;position:static;border-bottom:1px solid #bbb;padding:5px 4px;color:black}#printSheet th{background:#e5eee8}#printSheet tr{break-inside:avoid}#printSheet .print-meta{font-size:10pt;margin:7px 0}#printSheet .print-total{font-weight:bold;margin-top:8px}}
 </style>
 </head>
 <body><main>
-<header><div><h1>PickGuide</h1><p class="muted">NFL straight-up decision support · Local edition</p></div><div><div id="snapshot" class="muted"></div><div id="storage" class="muted" role="status">Connecting to local storage…</div></div></header>
+<header><div class="brand"><span class="football-mark" aria-hidden="true"></span><div><h1>PickGuide</h1><p class="muted">NFL straight-up · Local edition</p></div></div><div><div id="snapshot" class="muted"></div><div id="storage" class="muted" role="status">Connecting to local storage…</div></div></header>
 <section class="cards" aria-label="Model summary">
 <div class="card"><span class="muted">Expected wins</span><strong id="expected">—</strong></div>
 <div class="card"><span class="muted">Market disagreements</span><strong id="differences">—</strong></div>
-<div class="card"><span class="muted">High-risk games</span><strong id="risks">—</strong></div>
-<div class="card"><label class="muted" for="total">Monday total</label><br><input id="total" type="number" min="0" max="200" aria-label="Monday tiebreaker total"> <button id="whyTotal" class="total-link" type="button">Why?</button></div>
+<div class="card"><span class="muted">High model risk</span><strong id="risks">—</strong></div>
+<div class="card"><label class="muted" for="total">Monday total</label><div class="total-controls"><input id="total" type="number" min="0" max="200" aria-label="Monday tiebreaker total"> <button id="whyTotal" class="total-link" type="button">Why?</button></div></div>
 </section>
 <section class="panel" aria-label="Automatic data">
-<div class="feed-summary"><h2>Data refresh</h2><button id="refreshData" class="primary" type="button">Refresh data</button><label class="muted"><input id="autoRefresh" type="checkbox" checked> Auto refresh</label><button id="clearOverrides" type="button" hidden>Use feed values</button></div>
+<div class="feed-summary"><h2>Data refresh</h2><div id="feedCompact" class="compact-feed" aria-label="Feed status"></div><button id="refreshData" class="primary" type="button">Refresh data</button><label class="muted"><input id="autoRefresh" type="checkbox" checked> Auto refresh</label><button id="clearOverrides" type="button" hidden>Use feed values</button></div>
 <p id="refreshMessage" class="status-note" role="status">Automatic refresh runs on launch and every 30 minutes while open. Current market prices are sourced from nflverse, not a named sportsbook.</p>
-<div id="feedStatus" class="feed-status"></div>
-<div id="changeLog"></div>
+<details class="feed-details"><summary>Source details &amp; refresh history</summary><div id="feedStatus" class="feed-status"></div><div id="changeLog"></div></details>
 </section>
-<section class="panel">
-<h2>Pick’em entry sheet</h2>
-<p class="muted">60% no-vig market · 25% Football Stat Lab · 15% Fantasy Trade Target. Edit odds and away-team model probabilities; confidence points recalculate. Click a pick to see its justification, counterevidence and pregame checks. Context flags do not change the probability blend.</p>
+<section class="panel" id="entry">
+<div class="feed-summary"><h2>Pick’em entry sheet</h2><span class="muted">60% market · 25% Stat Lab · 15% FTT</span></div>
 <div class="actions">
 <label for="week">Week</label><select id="week"></select>
 <label for="saved">Forecast</label><select id="saved"><option value="">Working draft</option></select>
 <button id="freeze" class="primary">Save forecast snapshot</button>
-<button id="download">Export JSON</button>
+<button id="print" type="button">Print picks</button><button id="toggleInputs" type="button" aria-expanded="false">Show inputs</button><button id="download">Export JSON</button>
 <button id="import">Import JSON</button><input type="file" id="file" accept="application/json,.json" hidden>
 <span id="error" class="error" role="alert"></span></div>
 <p class="muted" id="forecastStatus">Working draft</p>
-<div class="tablewrap"><table><thead><tr><th>Date</th><th>Matchup</th><th>Away odds</th><th>Home odds</th><th>Stat Lab<br>away %</th><th>FTT<br>away %</th><th>Pick</th><th>Win %</th><th>Points</th><th>Risk</th><th>Review note</th><th>Result</th></tr></thead><tbody id="games"></tbody></table></div>
+<div class="tablewrap"><table><thead><tr><th>Date</th><th>Matchup</th><th class="model-col">Away odds</th><th class="model-col">Home odds</th><th class="model-col">Stat Lab %</th><th class="model-col">FTT %</th><th>Pick</th><th>Win %</th><th>Points</th><th>Risk</th><th>Review note</th><th>Result</th></tr></thead><tbody id="games"></tbody></table></div>
 </section>
-<section class="panel"><h2>Performance check</h2><p id="performance" class="muted">Enter completed game winners to compare the blend with market-only selections and Brier scores.</p></section>
-<section class="panel sources"><h2>Snapshot sources</h2><p class="muted">Source data is retrieved and cached locally; available feeds are not guaranteed live. No automated wagering. Save a forecast snapshot before kickoff to keep original predictions separate from results.</p><div id="sources"></div></section>
-</main>
+<section class="panel"><h2>Performance &amp; learning</h2><p id="performance" class="muted">Results are retrieved automatically.</p><div id="learning"><p class="muted">Historical report loads from local storage.</p></div></section>
+<section class="panel sources"><details><summary>Snapshot sources &amp; methodology</summary><p class="muted">Source data is retrieved and cached locally; available feeds are not guaranteed live. No automated wagering. Save a forecast snapshot before kickoff to keep original predictions separate from results.</p><div id="sources"></div></details></section>
+</main><section id="printSheet" aria-label="Printable final picks"></section>
 <dialog id="analysisDialog" aria-labelledby="analysisTitle">
 <div class="dialog-head"><div><div class="muted" id="analysisSubtitle"></div><h2 id="analysisTitle">Pick analysis</h2></div><button id="closeAnalysis" type="button" aria-label="Close analysis">Close ✕</button></div>
 <div id="analysisBody" class="dialog-content"></div>

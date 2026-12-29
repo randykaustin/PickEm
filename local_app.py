@@ -15,6 +15,7 @@ import sys
 import time
 import threading
 import data_pull
+import learning
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
@@ -44,6 +45,14 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS snapshots(
           id INTEGER PRIMARY KEY AUTOINCREMENT, week_id TEXT NOT NULL,
           created_at TEXT NOT NULL, pregame INTEGER NOT NULL, payload TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS historical_market(
+          season INTEGER NOT NULL, week INTEGER NOT NULL, game_id TEXT PRIMARY KEY,
+          market REAL NOT NULL, won_away INTEGER NOT NULL, source TEXT NOT NULL, captured_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS historical_replay(
+          season INTEGER NOT NULL, week INTEGER NOT NULL, payload TEXT, error TEXT NOT NULL,
+          attempted_at TEXT NOT NULL, PRIMARY KEY(season,week)
         );
         """)
     db.chmod(0o600)
@@ -100,7 +109,7 @@ def validate(state):
         if not isinstance(g.get("note",""),str) or len(g.get("note",""))>2000: raise ValueError("Invalid review note.")
         manual=g.get("manualFields",[])
         if not isinstance(manual,list) or any(x not in ("awayOdds","homeOdds","statLab","ftt") for x in manual):raise ValueError("Invalid manual field override.")
-        for key in ("autoEvidence","inputMeta"):
+        for key in ("autoEvidence","inputMeta","injuryIntel"):
             if not isinstance(g.get(key,{}),dict) or any(not isinstance(item,dict) for item in g.get(key,{}).values()):raise ValueError("Invalid source evidence.")
         review=g.get("review",{})
         if not isinstance(review,dict) or len(review)>11: raise ValueError("Invalid analysis review.")
@@ -215,7 +224,11 @@ def refresh_data(db, request, gather=data_pull.gather, instant=None):
                 old["resultConflicts"]=conflicts
                 try:save_week(db,old,rec["revision"]);n+=count
                 except Conflict:skipped.append(key)
-        return {"weekId":target,"revision":result["revision"],"refreshAt":state["lastRefresh"],"changes":state.get("refreshChanges",[]),"resultsAdded":n,"skippedWeeks":skipped,"sourceStatus":state["feedStatus"]}
+        with connect(db) as c:learning.capture_market(c,data["schedule"],t)
+        replay=None
+        if gather is data_pull.gather and data["schedule"]:
+            replay=learning.backfill(db,data["schedule"],y,t)
+        return {"weekId":target,"revision":result["revision"],"refreshAt":state["lastRefresh"],"changes":state.get("refreshChanges",[]),"resultsAdded":n,"historicalReplay":replay,"skippedWeeks":skipped,"sourceStatus":state["feedStatus"]}
     finally:refresh_lock.release()
 
 
@@ -234,8 +247,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local_host(): return self.send_json({"error":"Local requests only."},403)
         u=urlsplit(self.path); q=parse_qs(u.query); key=q.get("id",[""])[0]
         try:
-            if u.path=="/api/health": return self.send_json({"app":"PickGuide","version":4})
+            if u.path=="/api/health": return self.send_json({"app":"PickGuide","version":5})
             with connect(self.db) as conn:
+                if u.path=="/api/learning":
+                    season=int(q.get("season",[datetime.now().year])[0]);return self.send_json(learning.report(conn,season))
                 if u.path=="/api/weeks":
                     return self.send_json([dict(r) for r in conn.execute("SELECT id,label,revision,updated_at AS updatedAt FROM weeks ORDER BY id DESC")])
                 if u.path=="/api/week":
@@ -266,6 +281,17 @@ class Handler(BaseHTTPRequestHandler):
                 result=save_week(self.db,body["state"],body["revision"])
             elif self.path=="/api/refresh":
                 result=refresh_data(self.db,body)
+            elif self.path=="/api/history":
+                season=body.get("season")
+                if type(season) is not int or not 2000<=season<=2100:raise ValueError("Invalid season.")
+                if not refresh_lock.acquire(blocking=False):raise Conflict("A refresh is already in progress.")
+                try:
+                    t=datetime.now(timezone.utc)
+                    try:rows=data_pull.parse_schedule(data_pull.checked_text(data_pull.SCHEDULE))
+                    except Exception:rows=data_pull.parse_schedule(data_pull.checked_text(data_pull.SCHEDULE_CDN))
+                    with connect(self.db) as c:learning.capture_market(c,rows,t)
+                    result=learning.backfill(self.db,rows,season,t,limit=6)
+                finally:refresh_lock.release()
             elif self.path=="/api/snapshot":
                 result=freeze(self.db,body["weekId"],body["revision"])
             else: return self.send_json({"error":"Not found."},404)
