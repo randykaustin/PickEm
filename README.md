@@ -1,6 +1,6 @@
 # PickGuide
 
-A local NFL straight-up Pick'em decision-support prototype. No live feeds or automated wagering.
+A local NFL straight-up Pick'em decision-support prototype with automatic source refresh. No automated wagering.
 
 ## Install on Chromebook / Debian Linux
 
@@ -22,7 +22,7 @@ No external Python packages, API keys, or sudo needed. To run without installing
 - Default DB: `~/.local/share/pickguide/pickguide.sqlite3` (respects XDG_DATA_HOME). Installation/update stops the previous installed server and replaces application code only; it never overwrites the database.
 - **Save forecast snapshot** records the original inputs, weights, probabilities, picks and points. The statistical profile, contextual review and source totals are frozen with the snapshot. Snapshot predictions are immutable in the UI/API; actual results come from the working draft. A snapshot saved after any kickoff, without kickoff timestamps, or with any known results is labeled retrospective; never use it as a true pregame forecast.
 - Review saved predictions in the Forecast selector. To enter results or edit odds, select Working draft. Accuracy and Brier score compare the blend with market-only picks. Ties are not yet graded; leave tied games pending.
-- **Export JSON** preserves inputs and predictions; **Import JSON** accepts the same state schema with a unique regular-season weekId (e.g., 2026-W18). It rejects overwrite of existing weeks. Future fixtures/inputs must be supplied manually. A ready-to-use Week 17 sample is seeded only if the DB is empty.
+- **Export JSON** preserves inputs and predictions; **Import JSON** accepts the same state schema with a unique regular-season weekId (e.g., 2026-W18). It rejects overwrite of existing weeks. Future regular-season weeks are created automatically on launch when a verified slate is available; missing provider data can be entered manually. A ready-to-use Week 17 sample is seeded only if the DB is empty.
 - For backups, close the app/server and copy the SQLite database (or use SQLite's online backup utility). The export is a portable data extract, not a complete database backup.
 - The static Replit demo remains temporary; run locally for durable storage.
 
@@ -40,15 +40,30 @@ Click any team in the Pick column for the high-level justification, strongest co
 
 Click **Why?** by the Monday total for the three source totals, range and proposed median. You can keep the manual total or use the median. The median heuristic is not backtested.
 
-The Week 17 starter dataset is dated Dec 29, 2026, with statistics through Week 16 and preliminary contextual information. See data.mjs, profiles.mjs and context.mjs for sources. Inputs and late-breaking context require manual refresh; there is no live source integration, no automatic injury/weather feed, no opponent-adjusted strength algorithm and no unvalidated probability override. New weekly JSON imports can include the same optional profile, review and tiebreaker fields. No claims of outperforming the market.
+The Week 17 starter dataset is dated Dec 29, 2026, with statistics through Week 16 and preliminary contextual information. See data.mjs, profiles.mjs and context.mjs for sources. v0.4 adds automatic refresh of supported feeds (below). Final inactives, playoff/starter-rest decisions and unreported developments still require manual review. Opponent-adjusted source ratings are contextual only; no unvalidated probability override. New weekly JSON imports can include the same optional profile, review and tiebreaker fields. No claims of outperforming the market.
+
+## Automatic data acquisition (v0.4)
+
+**Refresh data** reloads the selected working week. On launch with Auto refresh enabled the app looks up the current regular-season week when the last refresh is more than 30 minutes old; while the window is open and visible, it refreshes about every 30 minutes when not editing or viewing a saved forecast. No scheduled background job runs after the window closes. Source requests go directly from the local Python backend; no keys or paid subscriptions are needed.
+
+- **nflverse schedules:** regular-season fixtures, Eastern kickoff, results, two-sided American moneylines, totals, listed quarterbacks, venue, rest. The published schedule feed is an unattributed market reference (not a named bookmaker or a guaranteed real-time quote). The documented nflverse CSV is preferred, with its jsDelivr mirror as a transport fallback. If unavailable, Football Stat Lab's games endpoint can provide fixtures, never substitute invented moneylines. The original William Hill seed inputs remain identified as such until updated.
+- **nflverse team stats:** matched by team/game ID to all preceding completed games. Compute record, points, home/road and last five, gross pass/rush yardage (including opponent averages), sacks, EPA proxy (passing + rushing EPA / attempts, carries and sacks), and turnover margin from interceptions and total lost fumbles. Only use weeks strictly prior to the forecast, with no partial-week or post-kickoff results in the profile. Source: https://nflverse.com/data.html (CC BY 4.0). If incomplete, retain an existing statistical profile; new drafts may show partial scoring-only profiles.
+- **Football Stat Lab:** documented free /api/v1/games and /api/v1/teams endpoints, one bulk request each, spaced at least one second. Record unrounded away probability (1 minus the returned home probability), projected total and the source build time. Opponent-adjusted ratings are descriptive context only. Credit https://footballstatlab.com/developers.
+- **Fantasy Trade Target:** the public weekly straight-up table, only if the site's robots directives allow it. Parse the published percentage and projected score, cross-check both team identities and season/week. No private or undocumented API access. A page/layout or access change can interrupt the feed, in which case retain previous valid inputs without synthesizing a forecast. Source: https://fantasytradetarget.com/terms-of-service.
+- **Injuries:** current-week nflverse injury reports and practice status; missing reports are not evidence of healthy teams. Confirm inactives separately.
+- **Weather:** National Weather Service hourly forecast at the scheduled venue for mapped US stadiums within the forecast horizon, with indoor venues noted. Unknown/neutral venues, unconfirmed retractable roofs, or missing observations are flagged or left unfilled, not inferred. https://www.weather.gov/documentation/services-web-api.
+
+The status panel shows retrieval and publication times when available, partial or unavailable feeds and substantial confidence changes (2 percentage points or a pick change). Manual changes to odds or a source probability are highlighted and preserved on future updates; use **Use feed values** to release those overrides. The unrounded 60/25/15 blend remains unchanged. Missing numeric inputs are blank; no pick is computed for that game, no confidence ranking is final, and a frozen forecast requires complete inputs and a tiebreaker. Manual results are not overwritten when they conflict with a feed; exact ties are recorded but excluded from binary-outcome accuracy. Automatic updates only change forecasts before kickoff. Older weeks get result-only updates. Frozen forecasts, source inputs and previously saved reviews are never rewritten. Source errors retain the last retrieved data with an explicit status rather than replace them with estimates. All data and source timestamps remain in the same SQLite file.
+
+The Monday total defaults to the rounded median of the nflverse line and model totals, when all three are available. A manual total persists. If no Monday game exists, enter the applicable pool tiebreaker manually.
 
 ## Tests
 
 ```sh
 node --test model.test.mjs analysis.test.mjs
-python3 -m unittest test_local_app
+python3 -m unittest test_local_app test_data_pull
 ```
 
 ## Roadmap
 
-Authorized live data sources, automatic weekly fixtures, configurable and backtested weights, improved risk model and tiebreaker, calibrated probability tracking, tie handling, database backup/restoration, and packaging for additional operating systems.
+Optional separately identified bookmaker API, verified official inactives and playoff scenario updates, configurable and backtested weights, improved risk model and tiebreaker, calibrated probability tracking, database backup/restoration, and packaging for additional operating systems.

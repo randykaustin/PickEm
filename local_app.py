@@ -13,6 +13,8 @@ import sqlite3
 import subprocess
 import sys
 import time
+import threading
+import data_pull
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
@@ -61,7 +63,7 @@ def validate(state):
     games = state.get("games")
     if not isinstance(games,list) or not 1 <= len(games) <= 16:
         raise ValueError("Enter between one and 16 games.")
-    if type(state.get("mondayTotal")) is not int or not number(state.get("mondayTotal"),0,200): raise ValueError("Invalid tiebreaker.")
+    if state.get("mondayTotal") is not None and (type(state.get("mondayTotal")) is not int or not number(state.get("mondayTotal"),0,200)): raise ValueError("Invalid tiebreaker.")
     version=state.get("analysisVersion")
     if version is not None and (type(version) is not int or version!=1):
         raise ValueError("Unsupported analysis version.")
@@ -80,6 +82,8 @@ def validate(state):
     if not isinstance(total,dict) or any(k in total and total[k] is not None and not number(total[k],0,200) for k in ("market","statLab","ftt")):
         raise ValueError("Invalid tiebreaker evidence.")
     if not isinstance(total.get("note",""),str) or len(total.get("note",""))>1000: raise ValueError("Invalid tiebreaker note.")
+    if not isinstance(state.get("feedStatus",{}),dict) or any(not isinstance(v,dict) for v in state.get("feedStatus",{}).values()):raise ValueError("Invalid feed metadata.")
+    if not isinstance(state.get("refreshChanges",[]),list) or not isinstance(state.get("resultConflicts",[]),list):raise ValueError("Invalid change log.")
     ids = set()
     for g in games:
         if not isinstance(g,dict) or type(g.get("id")) is not int or g["id"] < 1 or g["id"] in ids:
@@ -89,11 +93,15 @@ def validate(state):
             raise ValueError("A date and two teams are required.")
         if g["away"] == g["home"]: raise ValueError("A team cannot play itself.")
         for k in ("awayOdds","homeOdds"):
-            if not number(g.get(k),-100000,100000) or abs(g[k])<100: raise ValueError("Invalid American odds.")
+            if g.get(k) is not None and (not number(g.get(k),-100000,100000) or abs(g[k])<100): raise ValueError("Invalid American odds.")
         for k in ("statLab","ftt"):
-            if not number(g.get(k),0,100): raise ValueError("Invalid probability.")
-        if g.get("winner","") not in ("",g["away"],g["home"]): raise ValueError("Invalid game winner.")
+            if g.get(k) is not None and not number(g.get(k),0,100): raise ValueError("Invalid probability.")
+        if g.get("winner","") not in ("",g["away"],g["home"],"Tie"): raise ValueError("Invalid game winner.")
         if not isinstance(g.get("note",""),str) or len(g.get("note",""))>2000: raise ValueError("Invalid review note.")
+        manual=g.get("manualFields",[])
+        if not isinstance(manual,list) or any(x not in ("awayOdds","homeOdds","statLab","ftt") for x in manual):raise ValueError("Invalid manual field override.")
+        for key in ("autoEvidence","inputMeta"):
+            if not isinstance(g.get(key,{}),dict) or any(not isinstance(item,dict) for item in g.get(key,{}).values()):raise ValueError("Invalid source evidence.")
         review=g.get("review",{})
         if not isinstance(review,dict) or len(review)>11: raise ValueError("Invalid analysis review.")
         for key,item in review.items():
@@ -117,7 +125,7 @@ def read_week(conn, id):
     if not row: return None
     return {"state":json.loads(row["state"]), "revision":row["revision"], "updatedAt":row["updated_at"]}
 
-def save_week(db, state, revision):
+def save_week(db, state, revision, allow_schedule=False):
     validate(state)
     with connect(db) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -126,8 +134,8 @@ def save_week(db, state, revision):
             raise Conflict("This week changed elsewhere. Reload before saving.")
         if existing:
             # Prevent accidental fixture identity changes and mismatched grading.
-            prior=[(g["id"],g["away"],g["home"],g.get("kickoff")) for g in existing["state"]["games"]]
-            after=[(g["id"],g["away"],g["home"],g.get("kickoff")) for g in state["games"]]
+            prior=[(g["id"],g["away"],g["home"],None if allow_schedule else g.get("kickoff")) for g in existing["state"]["games"]]
+            after=[(g["id"],g["away"],g["home"],None if allow_schedule else g.get("kickoff")) for g in state["games"]]
             if prior != after: raise ValueError("Existing fixtures cannot be replaced; create a new week.")
         stamp=now(); new=revision+1
         conn.execute("INSERT INTO weeks VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET label=excluded.label,state=excluded.state,revision=excluded.revision,updated_at=excluded.updated_at",
@@ -156,6 +164,8 @@ def freeze(db, week_id, revision):
         record=read_week(conn,week_id)
         if not record or record["revision"]!=revision: raise Conflict("Save your latest changes before creating a snapshot.")
         state=record["state"]; t=datetime.now(timezone.utc)
+        if any(not data_pull.complete(g) for g in state["games"]) or state.get("mondayTotal") is None:
+            raise ValueError("All three source forecasts, both market prices and the tiebreaker are needed before saving a forecast.")
         pregame=all(g.get("kickoff") and not g.get("winner") and datetime.fromisoformat(g["kickoff"].replace("Z","+00:00"))>t for g in state["games"])
         # Never alter a snapshot: actual outcomes stay in the week record.
         payload={"state":{**state,"games":[{**g,"winner":""} for g in state["games"]]},
@@ -166,6 +176,48 @@ def freeze(db, week_id, revision):
         return {"id":cur.lastrowid,"createdAt":stamp,"pregame":pregame}
 
 class Conflict(Exception): pass
+
+refresh_lock=threading.Lock()
+last_refresh_attempt=0.0
+def refresh_data(db, request, gather=data_pull.gather, instant=None):
+    """Optimistic revision check protects edits from network refresh; no archive updates."""
+    global last_refresh_attempt
+    if not refresh_lock.acquire(blocking=False): raise Conflict("A data refresh is already in progress.")
+    try:
+        if gather is data_pull.gather and time.monotonic()-last_refresh_attempt<60 and last_refresh_attempt:
+            raise Conflict("Please wait at least one minute between data refreshes.")
+        last_refresh_attempt=time.monotonic()
+        t=instant or datetime.now(timezone.utc)
+        wid=request.get("weekId")
+        auto=request.get("autoWeek") is True
+        if not isinstance(wid,str) or not re.fullmatch(r"20\d{2}-W(?:0[1-9]|1[0-8])",wid):
+            raise ValueError("Select a valid working week.")
+        with connect(db) as c:
+            records={row["id"]:read_week(c,row["id"]) for row in c.execute("SELECT id FROM weeks")}
+        initial=records.get(wid)
+        if not initial or request.get("revision")!=initial["revision"]:raise Conflict("Working draft changed. Reload before refreshing.")
+        data=gather(wid,auto,wid,now=t,known_games=initial["state"]["games"])
+        y,w=data["target"];target=f"{y}-W{w:02}"
+        existing=records.get(target)
+        if not existing:
+            if not data["fixtures"]:raise ValueError("No valid schedule for the new week.")
+            state=data_pull.blank_week(y,w,data["fixtures"]);rev=0
+        else:state=existing["state"];rev=existing["revision"]
+        state,n=data_pull.apply_refresh(state,data,t)
+        result=save_week(db,state,rev,allow_schedule=True)
+        # Only outcomes are refreshed for previously stored weeks. Never reforecast them.
+        skipped=[]
+        for key,rec in records.items():
+            if key==target:continue
+            old=rec["state"]
+            count,conflicts=data_pull.apply_results(old,data["schedule"],t)
+            if count or conflicts:
+                old["resultConflicts"]=conflicts
+                try:save_week(db,old,rec["revision"]);n+=count
+                except Conflict:skipped.append(key)
+        return {"weekId":target,"revision":result["revision"],"refreshAt":state["lastRefresh"],"changes":state.get("refreshChanges",[]),"resultsAdded":n,"skippedWeeks":skipped,"sourceStatus":state["feedStatus"]}
+    finally:refresh_lock.release()
+
 
 class Handler(BaseHTTPRequestHandler):
     db=None
@@ -182,7 +234,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local_host(): return self.send_json({"error":"Local requests only."},403)
         u=urlsplit(self.path); q=parse_qs(u.query); key=q.get("id",[""])[0]
         try:
-            if u.path=="/api/health": return self.send_json({"app":"PickGuide","version":3})
+            if u.path=="/api/health": return self.send_json({"app":"PickGuide","version":4})
             with connect(self.db) as conn:
                 if u.path=="/api/weeks":
                     return self.send_json([dict(r) for r in conn.execute("SELECT id,label,revision,updated_at AS updatedAt FROM weeks ORDER BY id DESC")])
@@ -212,6 +264,8 @@ class Handler(BaseHTTPRequestHandler):
             body=json.loads(self.rfile.read(length))
             if self.path=="/api/week":
                 result=save_week(self.db,body["state"],body["revision"])
+            elif self.path=="/api/refresh":
+                result=refresh_data(self.db,body)
             elif self.path=="/api/snapshot":
                 result=freeze(self.db,body["weekId"],body["revision"])
             else: return self.send_json({"error":"Not found."},404)
